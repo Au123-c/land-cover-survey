@@ -1,0 +1,105 @@
+version: '3.8'
+
+services:
+  db:
+    image: postgis/postgis:15-3.3
+    environment:
+      POSTGRES_USER: lailcs
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+      POSTGRES_DB: lailcs
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./backend/app/db/init:/docker-entrypoint-initdb.d
+    ports: ["5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lailcs"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7.2-alpine
+    ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  backend:
+    build:
+      context: ./backend
+      target: base
+    env_file: ./backend/.env
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+    ports: ["8000:8000"]
+    volumes:
+      - ./backend:/app
+      - uploads:/app/uploads
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/docs"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  inference:
+    build:
+      context: ./backend
+      target: inference
+    env_file: ./backend/.env
+    # 无 NVIDIA GPU 时注释掉 deploy 段,MODEL_VARIANT 用 mock 或 CPU
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    ports: ["8001:8001"]
+    volumes:
+      - ./models:/app/models
+
+  worker:
+    build:
+      context: ./backend
+      target: base
+    command: celery -A app.celery_app worker --loglevel=info
+    env_file: ./backend/.env
+    depends_on:
+      redis: { condition: service_healthy }
+      db: { condition: service_healthy }
+      backend: { condition: service_healthy }
+    volumes:
+      - ./backend:/app
+      - uploads:/app/uploads
+
+  frontend:
+    build: ./frontend
+    ports: ["3000:80"]
+    depends_on:
+      backend: { condition: service_healthy }
+
+  # 可选:容器内 cron 每日备份(免宿主机 crontab)。
+  # 若启用,backup_db.sh 需挂载 docker.sock 或改直连 pg_dump -h db;
+  # 推荐生产用宿主机 crontab(见 代码实现.md §7.2/§7.3)。
+  # db-backup:
+  #   image: alpine:3.19
+  #   depends_on: [db]
+  #   volumes:
+  #     - ./scripts/backup_db.sh:/opt/backup_db.sh:ro
+  #     - ./backups:/opt/lailcs/backups
+  #     - ./logs:/opt/lailcs/logs
+  #   environment:
+  #     POSTGRES_USER: ${POSTGRES_USER:-lailcs}
+  #     POSTGRES_DB: ${POSTGRES_DB:-lailcs}
+  #   entrypoint: |
+  #     sh -c 'apk add --no-cache docker-cli bash >/dev/null &&
+  #            chmod +x /opt/backup_db.sh &&
+  #            echo "0 2 * * * /opt/backup_db.sh >> /opt/lailcs/logs/backup.log 2>&1" | crontab - &&
+  #            crond -f -l 2'
+
+volumes:
+  pgdata:
+  uploads:

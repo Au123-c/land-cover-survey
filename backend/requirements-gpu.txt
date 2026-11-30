@@ -1,0 +1,9 @@
+# GPU 推理依赖(inference 阶段,体积大单独分层;无 GPU 环境装不上不阻塞 base)
+# 安装失败时 Dockerfile 会回退 mock 模式,不影响联调
+torch==2.3.0
+torchvision==0.18.0
+# mmseg:OpenMMLab 官方语义分割工具箱(Apache-2.0)
+mmengine==0.10.4
+mmcv==2.2.0 -f https://download.openmmlab.com/mmcv/dist/cu121/torch2.3/index.html
+mmsegmentation==1.2.1
+mmpretrain==1.1.1

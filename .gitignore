@@ -1,0 +1,26 @@
+# 环境与密钥
+backend/.env
+*.env
+!.env.example
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# Node
+node_modules/
+frontend/dist/
+
+# 数据与产物
+uploads/
+backups/
+logs/
+models/*.pth
+*.geotiff
+*.tif
+
+# IDE
+.idea/
+.vscode/
