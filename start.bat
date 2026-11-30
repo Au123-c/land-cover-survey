@@ -20,9 +20,16 @@ if not exist .env (
 docker compose up -d --build
 
 echo [..] 等待数据库启动...
+set /a waitcount=0
 :wait_db
 docker compose exec -T db pg_isready -U lailcs >nul 2>nul
 if %errorlevel% neq 0 (
+    set /a waitcount+=1
+    if %waitcount% geq 30 (
+        echo [X] 数据库 30 秒内未就绪,请查看: docker compose logs db
+        pause
+        exit /b 1
+    )
     timeout /t 1 /nobreak >nul
     goto wait_db
 )

@@ -9,7 +9,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import CORS_ORIGINS
-from app.routers import auth, exports, internal, polygons, stats, tasks
+from app.routers import auth, exports, images, internal, polygons, stats, tasks
 
 
 @asynccontextmanager
@@ -56,6 +56,7 @@ async def ws_progress(websocket: WebSocket, task_id: str):
 API = "/api/v1"
 app.include_router(auth.router, prefix=API)
 app.include_router(tasks.router, prefix=API)
+app.include_router(images.router, prefix=API)
 app.include_router(polygons.router, prefix=API)
 app.include_router(stats.router, prefix=API)
 app.include_router(exports.router, prefix=API)

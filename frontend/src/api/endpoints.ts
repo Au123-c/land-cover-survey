@@ -11,6 +11,8 @@ export const endpoints = {
   // ---------- 认证 ----------
   login: (username: string, password: string) =>
     api.post('/auth/login', { username, password }), // -> {access_token, user}
+  register: (body: { username: string; password: string; role: string }) =>
+    api.post('/auth/register', body), // 201,admin only(P9 设置页)
   me: () => api.get('/auth/me'),
 
   // ---------- 任务 ----------
@@ -29,6 +31,8 @@ export const endpoints = {
     files.forEach((f) => fd.append('files', f));
     return api.post(`/tasks/${taskId}/images`, fd); // 无 CRS 文件后端 400
   },
+  listImages: (taskId: string) => api.get(`/tasks/${taskId}/images`),
+  deleteImage: (imageId: string) => api.delete(`/images/${imageId}`),
 
   // ---------- 推理(异步) ----------
   startInfer: (taskId: string) => api.post(`/tasks/${taskId}/infer`, {}), // 202
@@ -53,6 +57,9 @@ export const endpoints = {
     api.get(`/tasks/${taskId}/stats`, { params: { version } }),
   exportTask: (taskId: string, format: 'geojson' | 'shp' | 'kml', bbox?: string) =>
     api.get(`/tasks/${taskId}/export`, { params: { format, bbox }, responseType: 'blob' }),
+  startReport: (taskId: string) => api.post(`/tasks/${taskId}/report`), // 202 -> {report_id}(可降级项)
+  getReport: (taskId: string, reportId: string) =>
+    api.get(`/tasks/${taskId}/report/${reportId}`, { responseType: 'blob' }),
 };
 
 export type { Polygon, Task };
