@@ -7,7 +7,8 @@
 ### 第 0 步(所有人,半小时)
 1. 克隆本仓库,`git checkout -b feature/你的模块`
 2. 装好 Docker Desktop;B 另装 CUDA 环境(有 GPU 的话)
-3. 通读: `任务清单-按人.md`(你的那节) + `课设说明.md` 对应功能章
+3. **通读 `docs/00-项目说明.md`(10 分钟,看懂项目全貌)**——不清楚项目在干嘛的先读这个
+4. 再读: `任务清单-按人.md`(你的那节) + `课设说明.md` 对应功能章
 
 ### D(数据库/DevOps)—— 大家都等你的 compose 和表
 - [ ] 生成两份环境变量:`cp .env.example .env`(根目录,compose 插值 db 密码用)+ `cp backend/.env.example backend/.env`,**两处 DB_PASSWORD 保持一致**(或直接 `./start.sh` 自动生成)
