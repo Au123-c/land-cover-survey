@@ -88,6 +88,8 @@ POST /tasks/{id}/infer       {}   → 202 {inference_id, status: "pending"}
 GET  /tasks/{id}/progress    → 200 {status, progress: 0.73, patches_done, patches_total}
 
 POST /tasks/{id}/cancel      → 200 {status: "cancelled"}
+                             语义: 取消的是推理(inferences 表),任务状态回 uploading,
+                             前端复位按钮,允许重新触发
 ```
 
 WebSocket: `ws://.../ws/tasks/{id}/progress`,每秒推送同 progress 结构。

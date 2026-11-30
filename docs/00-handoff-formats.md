@@ -7,11 +7,12 @@
 `POST {INFERENCE_URL}/infer`(B 实现,A 调用):
 
 ```json
-// 请求
-{ "task_id": "uuid", "image_path": "/app/uploads/xxx.tif" }
+// 请求(A 生成 inference_id = inferences 表行 id,传给 B;B 不得自行生成!)
+{ "task_id": "uuid", "image_path": "/app/uploads/xxx.tif", "inference_id": "uuid" }
 
 // 响应 202(切片数在这里,异步推理逐 patch 进行)
 { "inference_id": "uuid", "patches_total": 42, "status": "running" }
+// ↑ 响应里的 inference_id 必须等于请求里那个(回显,不做校验来源)
 
 // 失败 500
 { "detail": "模型加载失败: ..." }

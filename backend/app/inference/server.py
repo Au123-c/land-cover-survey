@@ -18,6 +18,10 @@ STRIDE = 512   # 50% 重叠
 class InferRequest(BaseModel):
     task_id: str
     image_path: str
+    # A 生成并传入(= backend inferences 表行 id),B 全程沿用:
+    # 进度 channel 'infer:{inference_id}' 和回调 /internal/infer/{inference_id}/done 都用它,
+    # B 不得自行生成——否则 A 的进度/回调对不上自己的数据库行(见 00-handoff-formats.md §1)
+    inference_id: str
 
 
 class InferAccepted(BaseModel):

@@ -13,7 +13,7 @@ router = APIRouter(prefix="/tasks", tags=["tasks"])
 VALID_TRANSITIONS: dict[str, set[str]] = {
     "pending": {"uploading"},
     "uploading": {"inferring", "failed"},
-    "inferring": {"reviewing", "failed"},
+    "inferring": {"reviewing", "failed", "uploading"},   # uploading = 用户取消推理,可重新触发
     "reviewing": {"done"},
     "failed": {"uploading"},
     "done": set(),
@@ -88,5 +88,7 @@ async def get_progress(task_id: str, session: AsyncSession = Depends(get_session
 
 @router.post("/{task_id}/cancel", status_code=200)
 async def cancel_infer(task_id: str, session: AsyncSession = Depends(get_session)) -> dict:
-    """TODO(A): celery revoke + inferences.status='cancelled'。"""
+    """TODO(A): celery revoke + inferences.status='cancelled';
+    任务状态 inferring -> uploading(_check_transition 已放行),用户可重新触发推理。
+    前端收到 200 后按钮复位;inference 的 cancelled 只记录在 inferences 表。"""
     raise HTTPException(status.HTTP_501_NOT_IMPLEMENTED, "TODO by A")
