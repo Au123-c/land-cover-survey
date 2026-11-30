@@ -2,7 +2,6 @@
 验收: MODEL_VARIANT=mock 时 POST /infer 返回 42 个 patch 的进度即可联调。
 """
 import os
-import random
 
 import numpy as np
 from fastapi import FastAPI, HTTPException, status

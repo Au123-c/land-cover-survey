@@ -5,7 +5,7 @@
 """
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import CORS_ORIGINS
@@ -32,6 +32,25 @@ app.add_middleware(
 @app.get("/api/v1/health")
 async def health():
     return {"status": "ok", "service": "lailcs-backend"}
+
+
+@app.websocket("/ws/tasks/{task_id}/progress")
+async def ws_progress(websocket: WebSocket, task_id: str):
+    """推理进度推送(契约 docs/00-api-contract.md §4)。
+
+    TODO(A): 从 inferences 表/Redis channel 读取进度,每秒推送;
+    payload 与 GET /tasks/{id}/progress 完全同构,断线由前端轮询兜底。
+    """
+    await websocket.accept()
+    try:
+        while True:
+            await websocket.receive_text()   # 占位:实为服务端单推,收到心跳才发
+            await websocket.send_json({
+                "status": "pending", "progress": 0.0,
+                "patches_done": 0, "patches_total": 0,
+            })
+    except WebSocketDisconnect:
+        pass
 
 
 API = "/api/v1"
