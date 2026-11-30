@@ -1,4 +1,4 @@
-"""【负责人 A】统计 (F7)——签名已定,只填 TODO。
+"""【负责人 D】统计 (F7)——签名已定,只填 TODO。(v2 再平衡:空间 SQL 归 D)
 红线: 直接调存储过程 sp_recalc_task_stats,禁止 Python 循环算面积。
 """
 from fastapi import APIRouter, Depends, HTTPException, status

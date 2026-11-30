@@ -1,5 +1,6 @@
-"""【负责人 A】多边形读写 (F4/F5/F6) + 版本——签名已定,只填 TODO。
+"""【负责人 D】多边形读写 (F4/F5/F6) + 版本——签名已定,只填 TODO。
 红线: 写操作必须走存储过程 sp_commit_version,禁止手拼事务。
+负责人变更(v2 再平衡): 本文件的填空本质是 PostGIS SQL,归 D。
 """
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession

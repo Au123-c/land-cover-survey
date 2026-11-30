@@ -1,4 +1,5 @@
-"""【负责人 A】mask -> GeoJSON(推理链路落库段)——签名已定,只填 TODO。
+"""【负责人 B】mask -> GeoJSON(推理链路落库段)——签名已定,只填 TODO。
+(v2 再平衡: 矢量化是 mask 的下游,与 tile.py 同属 rasterio/shapely 技术栈,归 B)
 输出直接喂 sp_commit_version 的 p_polygons,格式见 00-handoff-formats.md §2。
 """
 import numpy as np

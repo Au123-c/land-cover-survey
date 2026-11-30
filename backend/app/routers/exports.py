@@ -1,4 +1,4 @@
-"""【负责人 A】导出 (F8)——签名已定,只填 TODO。"""
+"""【负责人 E】导出 (F8)——签名已定,只填 TODO。(v2 再平衡: E 边实现边写测试)"""
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import Response
 from sqlalchemy.ext.asyncio import AsyncSession
