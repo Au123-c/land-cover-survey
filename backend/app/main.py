@@ -1,6 +1,7 @@
 """LAI-LCS 业务后端入口。
 
-已实现:健康检查 + 路由骨架挂载(各路由文件内为 TODO,负责人见文件头注释)。
+路由骨架已全部挂载——`uvicorn app.main:app` 启动后 http://localhost:8000/docs
+能看到全部 22 个接口(未实现的返回 501 TODO)。各负责人只填自己文件的函数体。
 """
 from contextlib import asynccontextmanager
 
@@ -8,6 +9,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import CORS_ORIGINS
+from app.routers import auth, exports, polygons, stats, tasks
 
 
 @asynccontextmanager
@@ -32,10 +34,9 @@ async def health():
     return {"status": "ok", "service": "lailcs-backend"}
 
 
-# --- 路由骨架:实现一个挂一个,取消对应注释 ---
-# from app.routers import auth, tasks, polygons, stats, exports
-# app.include_router(auth.router,     prefix="/api/v1")
-# app.include_router(tasks.router,    prefix="/api/v1")
-# app.include_router(polygons.router, prefix="/api/v1")
-# app.include_router(stats.router,    prefix="/api/v1")
-# app.include_router(exports.router,  prefix="/api/v1")
+API = "/api/v1"
+app.include_router(auth.router, prefix=API)
+app.include_router(tasks.router, prefix=API)
+app.include_router(polygons.router, prefix=API)
+app.include_router(stats.router, prefix=API)
+app.include_router(exports.router, prefix=API)

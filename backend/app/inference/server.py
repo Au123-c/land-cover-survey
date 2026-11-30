@@ -1,7 +1,54 @@
-"""【负责人 B】推理服务入口(FastAPI, 端口 8001)
-要求:
-- GET /health  -> {status, model_loaded, variant}
-- POST /infer  -> {task_id, image_path},同步返回 patches_total,逐 patch 进度经 Redis 发布
-- MODEL_VARIANT=mock 时返回随机 7 类 mask(第一阶段联调用,必须最先实现!)
-- MODEL_VARIANT=loveda 时走 model_wrapper + slide window
+"""【负责人 B】推理服务入口(FastAPI, 端口 8001)——签名已定,只填 TODO。
+验收: MODEL_VARIANT=mock 时 POST /infer 返回 42 个 patch 的进度即可联调。
 """
+import os
+import random
+
+import numpy as np
+from fastapi import FastAPI, HTTPException, status
+from pydantic import BaseModel
+
+app = FastAPI(title="LAI-LCS Inference", version="0.1.0")
+
+MODEL_VARIANT = os.getenv("MODEL_VARIANT", "mock")   # mock | loveda
+NUM_CLASSES = int(os.getenv("NUM_OUTPUT_CLASSES", "7"))
+PATCH_SIZE = 1024
+STRIDE = 512   # 50% 重叠
+
+
+class InferRequest(BaseModel):
+    task_id: str
+    image_path: str
+
+
+class InferAccepted(BaseModel):
+    inference_id: str
+    patches_total: int
+    status: str = "running"
+
+
+@app.get("/health")
+async def health() -> dict:
+    """TODO(B): 返回 {status, model_loaded, variant}。mock 恒 ok。"""
+    return {"status": "ok", "model_loaded": MODEL_VARIANT == "mock", "variant": MODEL_VARIANT}
+
+
+@app.post("/infer", response_model=InferAccepted, status_code=202)
+async def infer(req: InferRequest) -> InferAccepted:
+    """TODO(B) 三步:
+    1) rasterio.open(image_path) -> 按 PATCH_SIZE/STRIDE 算 patches_total(见 tile.py)
+    2) 逐 patch 推理(后台任务/线程),每片完成往 Redis channel 'infer:{inference_id}'
+       发布 {"type":"progress","patches_done":n,"patches_total":m}(见 00-handoff-formats.md §1)
+    3) 推理完成后把合并后的 features 调业务后端内部回调(00-handoff-formats.md §1 末尾)
+
+    mock 分支(必须最先实现):
+    mask = np.random.randint(1, NUM_CLASSES, (h, w), dtype=np.uint8) -> 走同一矢量化/回调链路
+    """
+    if MODEL_VARIANT == "mock":
+        raise HTTPException(status.HTTP_501_NOT_IMPLEMENTED, "TODO mock branch by B")
+    raise HTTPException(status.HTTP_501_NOT_IMPLEMENTED, "TODO loveda branch by B")
+
+
+def _mock_mask(h: int, w: int) -> np.ndarray:
+    """mock 专用:随机 7 类 mask。TODO(B): 让大块连通更真实,可用随机色块+高斯模糊。"""
+    return np.random.randint(1, NUM_CLASSES, (h, w), dtype=np.uint8)
