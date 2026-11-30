@@ -3,7 +3,8 @@
 torch==2.3.0
 torchvision==0.18.0
 # mmseg:OpenMMLab 官方语义分割工具箱(Apache-2.0)
+--find-links https://download.openmmlab.com/mmcv/dist/cu121/torch2.3/index.html
 mmengine==0.10.4
-mmcv==2.2.0 -f https://download.openmmlab.com/mmcv/dist/cu121/torch2.3/index.html
+mmcv==2.2.0
 mmsegmentation==1.2.1
 mmpretrain==1.1.1

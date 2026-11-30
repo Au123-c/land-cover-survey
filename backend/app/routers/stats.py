@@ -17,6 +17,6 @@ CLASS_NAMES = {1: "背景", 2: "建筑", 3: "道路", 4: "水体", 5: "裸地", 
 @router.get("/tasks/{task_id}/stats", response_model=list[StatsRow])
 async def get_stats(task_id: str, version: int | None = None,
                     session: AsyncSession = Depends(get_session)) -> list[StatsRow]:
-    """TODO(A): SELECT * FROM sp_recalc_task_stats(:task_id, :version)
-    -> 映射 StatsRow(class_name 从 CLASS_NAMES 取)。"""
+    """TODO(D): SELECT * FROM sp_recalc_task_stats(:task_id, :version)
+    -> 映射 StatsRow(class_name 存储过程不返回,从上面 CLASS_NAMES 取)。"""
     raise HTTPException(status.HTTP_501_NOT_IMPLEMENTED, "TODO by A")

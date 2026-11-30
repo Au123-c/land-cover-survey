@@ -50,7 +50,8 @@ services:
       context: ./backend
       target: inference
     env_file: ./backend/.env
-    # 无 NVIDIA GPU 时注释掉 deploy 段,MODEL_VARIANT 用 mock 或 CPU
+    # 无 NVIDIA GPU 时注释掉 deploy 段;若构建日志显示 GPU 依赖安装失败,
+    # 还须在此加 environment: MODEL_VARIANT=mock(镜像默认 loveda,无 mmseg 会在推理时报错)
     deploy:
       resources:
         reservations:

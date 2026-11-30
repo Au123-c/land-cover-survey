@@ -26,6 +26,9 @@ FROM base AS inference
 
 # torch + mmseg 在 requirements-gpu.txt 中(体积大,单独分层)
 COPY requirements-gpu.txt .
+# 注意: || 吞掉安装失败继续构建 —— B 构建后必须检查日志;
+# 若 GPU 依赖未装上,运行时须显式覆盖 MODEL_VARIANT=mock(compose inference 服务加 environment),
+# 否则 loveda 分支 import mmseg 会在首次 /infer 时才报错
 RUN pip install --no-cache-dir -r requirements-gpu.txt || \
     echo "[WARN] GPU 依赖安装失败,回退 CPU/mock 模式"
 
