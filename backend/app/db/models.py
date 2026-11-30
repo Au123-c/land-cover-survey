@@ -7,7 +7,7 @@ from datetime import datetime
 from uuid import uuid4
 
 from geoalchemy2 import Geometry
-from sqlalchemy import Boolean, CheckConstraint, Date, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy import BigInteger, Boolean, CheckConstraint, Date, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -50,7 +50,7 @@ class Image(Base):
     file_path: Mapped[str] = mapped_column(Text, nullable=False)
     width: Mapped[int] = mapped_column(Integer, nullable=False)
     height: Mapped[int] = mapped_column(Integer, nullable=False)
-    file_size: Mapped[int | None] = mapped_column(Integer)
+    file_size: Mapped[int | None] = mapped_column(BigInteger)  # 与迁移/DDL 一致用 BIGINT(200MB 级文件)
     crs: Mapped[str | None] = mapped_column(String(20))
     bbox: Mapped[Geometry | None] = mapped_column(Geometry(geometry_type="POLYGON", srid=4326))
     patches_count: Mapped[int] = mapped_column(Integer, server_default="0")
