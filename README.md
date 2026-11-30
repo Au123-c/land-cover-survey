@@ -15,7 +15,7 @@
 - [ ] `docker compose up -d` 六容器起得来(先注释掉 inference 的 GPU deploy 段)
 - [ ] `docker compose exec backend alembic upgrade head` 建表
 - [ ] 执行 `app/db/init/02-procedures.sql` 建存储过程
-- [ ] 验收: `SELECT * FROM sp_recalc_task_stats('<任一uuid>')` 不报错
+- [ ] 验收: `SELECT * FROM sp_recalc_task_stats('<任一uuid>')` 不报错;迁移自带种子账号 admin/admin123 能 POST /auth/login 登录成功
 - [ ] `db/database.py` 连接池 + sync_session(celery 用)
 - [ ] `routers/polygons.py` + `routers/stats.py`(空间 SQL:视口裁剪/面积/存储过程调用)
 - [ ] 备份演练跑通留痕 `docs/backup-drill.md`;k6 压测数据给 E

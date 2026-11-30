@@ -1,5 +1,6 @@
 """【负责人 A】JWT 认证路由——签名已定,只填函数体(标 TODO 处)。
 验收: 登录拿 token -> /auth/me 能取回当前用户(401/403 正确)。
+测试账号: 迁移已 seed 管理员 admin/admin123(0001_initial.py 尾部),用它验证登录链路。
 """
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.ext.asyncio import AsyncSession

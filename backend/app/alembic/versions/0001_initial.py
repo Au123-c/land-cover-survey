@@ -111,6 +111,16 @@ def upgrade() -> None:
     )
     op.create_index('idx_versions_task', 'versions', ['task_id'])
 
+    # ---- 种子用户(没有它,首次部署后 users 表为空,任何人都无法登录) ----
+    # 用 pgcrypto 的 crypt() 在库内生成 bcrypt 哈希($2a$ 格式,passlib 可直接校验),
+    # 避免"迁移里写死哈希/依赖 Python bcrypt"两种方案的环境问题。
+    op.execute("CREATE EXTENSION IF NOT EXISTS pgcrypto")
+    op.execute(
+        "INSERT INTO users (username, password_hash, role) "
+        "VALUES ('admin', crypt('admin123', gen_salt('bf', 12)), 'admin') "
+        "ON CONFLICT (username) DO NOTHING"
+    )
+
 
 def downgrade() -> None:
     op.drop_index('idx_versions_task', table_name='versions')
