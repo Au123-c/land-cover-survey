@@ -12,6 +12,10 @@ if not exist backend\.env (
     copy backend\.env.example backend\.env
     echo [i] 已生成 backend\.env,请按需修改密码与密钥
 )
+if not exist .env (
+    copy .env.example .env
+    echo [i] 已生成根目录 .env(compose 插值用),请与 backend\.env 保持一致
+)
 
 docker compose up -d --build
 

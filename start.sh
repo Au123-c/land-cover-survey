@@ -11,6 +11,11 @@ if [ ! -f backend/.env ]; then
     cp backend/.env.example backend/.env
     echo "[i] 已生成 backend/.env,请按需修改密码与密钥"
 fi
+# 根目录 .env 供 docker compose 插值(${DB_PASSWORD}),两处密码必须一致
+if [ ! -f .env ]; then
+    cp .env.example .env
+    echo "[i] 已生成根目录 .env(compose 插值用),请与 backend/.env 保持一致"
+fi
 
 docker compose up -d --build
 
