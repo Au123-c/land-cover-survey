@@ -100,8 +100,9 @@ GET /tasks/{id}/polygons?version=&bbox=minLng,minLat,maxLng,maxLat&classes=1,2,3
 → 200 GeoJSON FeatureCollection(每个 feature.properties:
    {id, class_id, confidence, source, modified_by, area_m2})
 
-POST /tasks/{id}/polygons    {class_id, geometry(Polygon GeoJSON)}
-→ 201 Feature                后端自动 version+1(走存储过程)
+POST /tasks/{id}/polygons    {class_id(1..7), geometry(GeoJSON Polygon 或 MultiPolygon)}
+→ 201 Feature                class_id 0/8 不接受(0=忽略,8=vehicle 课设不产出,弹窗已灰禁)
+                             后端自动 version+1(走存储过程),几何统一入库为 MultiPolygon
                              reviewer 角色才可调(surveyor 自己任务除外,按矩阵)
 
 PATCH /polygons/{id}         {class_id?, geometry?}

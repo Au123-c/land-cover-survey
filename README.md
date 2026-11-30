@@ -38,7 +38,7 @@
 - [ ] `cd frontend && npm install && npm run dev`(本地 dev 已配 /api 代理)
 - [ ] 从 `../droneseg/frontend/src/components/` 搬 UploadZone / SegMaskOverlay / MapViewer(读代码重写,勿复制文件——无 LICENSE)
 - [ ] `MapCanvas.tsx` 接 leaflet-geoman-free 画笔 + 自制撤销栈
-- [ ] 接口契约到了只改 `api/client.ts`
+- [ ] 接口契约到了把 `api/endpoints.ts` 的 `USE_MOCK` 改为 false,mock 分支清掉(只动这一个文件)
 
 ### E(测试/文档/导出)—— 与开发并行,不是收尾
 - [ ] `routers/exports.py` 导出三格式(边实现边写测试,这是你的代码贡献)

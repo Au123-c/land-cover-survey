@@ -118,12 +118,13 @@ class ProgressOut(BaseModel):
 
 # ---------- 多边形 ----------
 class PolygonCreate(BaseModel):
-    class_id: int = Field(ge=0, le=8)
-    geometry: dict  # GeoJSON Polygon
+    # 人工可创建类别仅 1..7:0=忽略不写库,8=vehicle 课设不产出(前端弹窗已灰禁)
+    class_id: int = Field(ge=1, le=7)
+    geometry: dict  # GeoJSON Polygon 或 MultiPolygon,入库统一转 MultiPolygon(EPSG:4326)
 
 
 class PolygonPatch(BaseModel):
-    class_id: Optional[int] = Field(default=None, ge=0, le=8)
+    class_id: Optional[int] = Field(default=None, ge=1, le=7)
     geometry: Optional[dict] = None
 
 
