@@ -3,6 +3,10 @@
 import { api } from './client';
 import type { Polygon, Task } from './types';
 
+/** mock 开关(约定见 00-api-contract.md 末尾):true=读 src/mocks/ 静态 JSON;
+ *  契约实现完成后改 false 并清掉各函数里的 mock 分支,只动本文件。 */
+export const USE_MOCK = true;
+
 export const endpoints = {
   // ---------- 认证 ----------
   login: (username: string, password: string) =>

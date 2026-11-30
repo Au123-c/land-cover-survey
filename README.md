@@ -10,7 +10,7 @@
 3. 通读: `任务清单-按人.md`(你的那节) + `课设说明.md` 对应功能章
 
 ### D(数据库/DevOps)—— 大家都等你的 compose 和表
-- [ ] `cp backend/.env.example backend/.env` 改密码
+- [ ] 生成两份环境变量:`cp .env.example .env`(根目录,compose 插值 db 密码用)+ `cp backend/.env.example backend/.env`,**两处 DB_PASSWORD 保持一致**(或直接 `./start.sh` 自动生成)
 - [ ] `docker compose up -d` 六容器起得来(先注释掉 inference 的 GPU deploy 段)
 - [ ] `docker compose exec backend alembic upgrade head` 建表
 - [ ] 执行 `app/db/init/02-procedures.sql` 建存储过程

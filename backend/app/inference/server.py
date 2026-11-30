@@ -41,7 +41,8 @@ async def infer(req: InferRequest) -> InferAccepted:
     3) 推理完成后把合并后的 features 调业务后端内部回调(00-handoff-formats.md §1 末尾)
 
     mock 分支(必须最先实现):
-    mask = np.random.randint(1, NUM_CLASSES, (h, w), dtype=np.uint8) -> 走同一矢量化/回调链路
+    mask = np.random.randint(0, NUM_CLASSES, (h, w), dtype=np.uint8) -> 走同一矢量化/回调链路
+    注意: mock 与真模型同编码(0..6),+1 偏移统一在 vectorize_service 做(00-handoff-formats.md §2)
     """
     if MODEL_VARIANT == "mock":
         raise HTTPException(status.HTTP_501_NOT_IMPLEMENTED, "TODO mock branch by B")
@@ -49,5 +50,6 @@ async def infer(req: InferRequest) -> InferAccepted:
 
 
 def _mock_mask(h: int, w: int) -> np.ndarray:
-    """mock 专用:随机 7 类 mask。TODO(B): 让大块连通更真实,可用随机色块+高斯模糊。"""
-    return np.random.randint(1, NUM_CLASSES, (h, w), dtype=np.uint8)
+    """mock 专用:随机 7 类 mask,编码 0..6(与 mmseg 真模型一致,勿输出 1..7)。
+    TODO(B): 让大块连通更真实,可用随机色块+高斯模糊。"""
+    return np.random.randint(0, NUM_CLASSES, (h, w), dtype=np.uint8)

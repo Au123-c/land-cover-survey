@@ -20,6 +20,12 @@ pyproj==3.6.1
 opencv-python-headless==4.9.0.80
 numpy==1.26.4
 
+# 导出(F8,负责人 E):shp/kml 格式转换
+geopandas==1.0.1
+
+# PDF 报告(可降级项,负责人 E 做到报告时再启用)
+# reportlab==4.2.0
+
 # 认证
 python-jose[cryptography]==3.3.0
 passlib[bcrypt]==1.7.4

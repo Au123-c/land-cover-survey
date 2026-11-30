@@ -33,7 +33,7 @@
 ]}
 ```
 
-## 2. 矢量化输出 → 存储过程(A 内部约定,写单测)
+## 2. 矢量化输出 → 存储过程(B 实现 vectorize,D/A 消费,写单测)
 
 `vectorize_service.mask_to_geojson()` 的返回值,直接喂 `sp_commit_version` 的 `p_polygons`:
 

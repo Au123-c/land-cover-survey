@@ -1,7 +1,7 @@
 """LAI-LCS 业务后端入口。
 
 路由骨架已全部挂载——`uvicorn app.main:app` 启动后 http://localhost:8000/docs
-能看到全部 22 个接口(未实现的返回 501 TODO)。各负责人只填自己文件的函数体。
+能看到全部 24 个接口(未实现的返回 501 TODO)。各负责人只填自己文件的函数体。
 """
 from contextlib import asynccontextmanager
 
@@ -9,7 +9,7 @@ from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import CORS_ORIGINS
-from app.routers import auth, exports, polygons, stats, tasks
+from app.routers import auth, exports, internal, polygons, stats, tasks
 
 
 @asynccontextmanager
@@ -59,3 +59,4 @@ app.include_router(tasks.router, prefix=API)
 app.include_router(polygons.router, prefix=API)
 app.include_router(stats.router, prefix=API)
 app.include_router(exports.router, prefix=API)
+app.include_router(internal.router, prefix="/internal")   # 容器网络内,不走 /api/v1,见 00-handoff-formats.md §1

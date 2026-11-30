@@ -95,6 +95,20 @@ class InferAccepted(BaseModel):
     status: Literal["pending"] = "pending"
 
 
+class FeatureItem(BaseModel):
+    """矢量化输出单条(B 产出,格式见 docs/00-handoff-formats.md §1/§2)。
+    class_id 已是 SQL 编码 1..7(+1 偏移在 vectorize_service 完成)。"""
+    class_id: int = Field(ge=1, le=7)
+    confidence: Optional[float] = None
+    source: Literal["ai", "manual"] = "ai"
+    geometry: dict  # GeoJSON MultiPolygon,坐标已 EPSG:4326
+
+
+class InferDonePayload(BaseModel):
+    """B→A 内部回调 POST /internal/infer/{id}/done 的 body。"""
+    features: list[FeatureItem]
+
+
 class ProgressOut(BaseModel):
     status: Literal["pending", "running", "succeeded", "failed", "cancelled"]
     progress: float = Field(ge=0, le=1)

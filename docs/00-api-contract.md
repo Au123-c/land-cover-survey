@@ -139,5 +139,5 @@ GET  /tasks/{id}/report/{rid} → 200 PDF 文件流
 ## C 的 mock 约定(契约没实现前)
 
 - `frontend/src/mocks/` 下按上面结构造静态 JSON
-- `api/client.ts` 里留 `USE_MOCK` 开关,契约通了只改这一个文件
+- `api/endpoints.ts` 里留 `USE_MOCK` 开关,契约通了只改这一个文件
 - **禁止**绕过 client 直接 fetch
