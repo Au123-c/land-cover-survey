@@ -39,7 +39,8 @@ services:
       - ./backend:/app
       - uploads:/app/uploads
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/docs"]
+      # python:3.10-slim 无 curl,用 urllib 探活(/docs 可访问即 FastAPI 已就绪)
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/docs')"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -60,12 +61,13 @@ services:
     ports: ["8001:8001"]
     volumes:
       - ./models:/app/models
+      - uploads:/app/uploads   # 必须与 backend 共享:推理服务要读上传的影像(handoff §1 image_path)
 
   worker:
     build:
       context: ./backend
       target: base
-    command: celery -A app.celery_app worker --loglevel=info
+    command: celery -A app.celery_app:celery_app worker --loglevel=info
     env_file: ./backend/.env
     depends_on:
       redis: { condition: service_healthy }
