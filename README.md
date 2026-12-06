@@ -1,61 +1,99 @@
 # LAI-LCS · 低空航拍城乡地表覆盖智能调查与编辑系统
 
-5 人协作仓库骨架。**每个人从下面的"开工清单"找自己的第一条任务**,文件头注释都标了【负责人】。
+导入 GeoTIFF → AI 分割 7 类 → 地图叠加 → 画笔修正 → 面积统计 → 导出 GeoJSON/SHP/KML → 版本追溯。
+本地部署 Web GIS，`docker compose` 一键起六容器。
 
-## 开工清单(按顺序执行,前后有依赖)
+| 层 | 技术 |
+|---|---|
+| 前端 | React 18 + Vite 5 + TS 5.3 · leaflet 1.9.4 + react-leaflet 4.2.1 + @geoman-io/leaflet-geoman-free · echarts 5.4.3 · zustand |
+| 后端 | FastAPI 0.111 · SQLAlchemy 2.0 · Celery 5.4 · Redis 7.2 · Python 3.10.12 |
+| 数据 | PostgreSQL 15.4 + PostGIS 3.3.4（7 表 + 4 个存储过程） |
+| 推理 | FastAPI 内部服务（mock 先行，mmseg 1.2 + PyTorch 2.1 真模型可后置） |
 
-### 第 0 步(所有人,半小时)
-1. 克隆本仓库,`git checkout -b feature/你的模块`
-2. 装好 Docker Desktop;B 另装 CUDA 环境(有 GPU 的话)
-3. **通读 `docs/00-项目说明.md`(10 分钟,看懂项目全貌)**——不清楚项目在干嘛的先读这个
-4. 再读: `任务清单-按人.md`(你的那节) + `课设说明.md` 对应功能章
+---
 
-### D(数据库/DevOps)—— 大家都等你的 compose 和表
-- [ ] 生成两份环境变量:`cp .env.example .env`(根目录,compose 插值 db 密码用)+ `cp backend/.env.example backend/.env`,**两处 DB_PASSWORD 保持一致**(或直接 `./start.sh` 自动生成)
-- [ ] `docker compose up -d` 六容器起得来(先注释掉 inference 的 GPU deploy 段)
-- [ ] `docker compose exec backend alembic upgrade head` 建表
-- [ ] 执行 `app/db/init/02-procedures.sql` 建存储过程
-- [ ] 验收: `SELECT * FROM sp_recalc_task_stats('<任一uuid>')` 不报错;迁移自带种子账号 admin/admin123 能 POST /auth/login 登录成功
-- [ ] `db/database.py` 连接池 + sync_session(celery 用)
-- [ ] `routers/polygons.py` + `routers/stats.py`(空间 SQL:视口裁剪/面积/存储过程调用)
-- [ ] 备份演练跑通留痕 `docs/backup-drill.md`;k6 压测数据给 E
-- 已就绪文件: `docker-compose.yml` / `app/db/schema/01-tables.sql` / `app/db/init/*.sql` / `app/alembic/*` / `app/db/models.py`(已完整,你 review) / `scripts/backup_db.sh` / `scripts/restore_db.sh`
+## 当前进度（2026-12-06）
 
-### B(AI 推理 + 矢量化)—— mock 模式必须最先跑通,A 和 C 都在等它
-- [ ] `python scripts/make_test_geotiff.py ../droneseg/backend/uploads/DJI_xxx.JPG test.tif` 造测试数据
-- [ ] 实现 `app/inference/server.py` 的 `MODEL_VARIANT=mock` 分支(随机 7 类 mask)
-- [ ] `app/services/vectorize_service.py` 矢量化三函数(**坐标换算必须写单测**)
-- [ ] 再做 `tile.py` 切片和 `model_wrapper.py`(真模型可后置)
-- [ ] `training/` 组合 mmseg 官方 LoveDA 配置(参考 training/README.md)
+| 模块 | 状态 |
+|---|---|
+| 数据库 | ✅ 7 表 + 4 函数（`sp_commit_version` / `sp_restore_version` / `sp_recalc_task_stats` / `fn_area_m2`），alembic 可一键建库 |
+| 后端 32 接口 | ✅ 全部实现，契约 §7 十三步闭环端到端跑通 |
+| 后端测试 | ✅ `58 passed`、覆盖率 71%、`smoke.sql` 版本模型断言通过 |
+| 推理（mock） | ✅ 8×8 网格 mock，进度走 Redis，回调落 `/data/results` |
+| 推理（真模型） | ⏳ `tile.py` / `model_wrapper.py` 待实现（课设允许降级） |
+| 前端 | ⏳ 10 个页面仍是壳，API 层与类型已就绪 |
+| 训练 | ⏳ LoveDA 配置就绪，权重未训 |
 
-### A(组长/后端编排)—— 等 D 的库 + B 的 mock 推理
-- [ ] 本地跑通 backend,确认 /docs 32 个接口可见(501 也算成功,全组信心锚点)
-- [ ] `routers/auth.py` JWT 登录(第一个真实接口)
-- [ ] `routers/tasks.py` 任务 CRUD + `tasks/inference_task.py` Celery 流程
-- [ ] 组长职责:契约维护、PR 合并验收、盯两个硬日期
+---
 
-### C(前端)—— 不等任何人,先 mock 数据开发
-- [ ] `cd frontend && npm install && npm run dev`(本地 dev 已配 /api 代理)
-- [ ] 从 `../droneseg/frontend/src/components/` 搬 UploadZone / SegMaskOverlay / MapViewer(读代码重写,勿复制文件——无 LICENSE)
-- [ ] `MapCanvas.tsx` 接 leaflet-geoman-free 画笔 + 自制撤销栈
-- [ ] 接口契约到了把 `api/endpoints.ts` 的 `USE_MOCK` 改为 false,mock 分支清掉(只动这一个文件)
+## 快速开始（本机无 GPU 也能跑）
 
-### E(测试/文档/导出)—— 与开发并行,不是收尾
-- [ ] `routers/exports.py` 导出三格式(边实现边写测试,这是你的代码贡献)
-- [ ] `docs/02-srs.md` 三种需求建模图(用例/DFD/状态机——状态机直接抄 tasks.py 的 VALID_TRANSITIONS,保证图文一致)——评分硬指标
-- [ ] 每完成一个模块,把验收结果写进 `docs/09-testing.md`
-- [ ] `tests/load/k6_smoke.js` 压测用例(执行靠 D 的环境)
+```powershell
+git clone https://github.com/TCWJH/Low-Altitude-Aerial-Survey-and-Smart-Editing-System-for-Urban-and-Rural-Land-Cover.git lailcs
+cd lailcs
 
-## 常用命令
-```bash
-./start.sh          # 一键起全部(或 start.bat)
-docker compose logs -f backend   # 看后端日志
-docker compose logs -f worker    # 看 Celery 日志
+# 配置一律走环境变量（本仓库不允许提交任何密钥文件）
+$env:DB_PASSWORD='changeme'; $env:INTERNAL_TOKEN='dev-internal-token'
+
+# 1) 起库 + 缓存
+docker compose -f docker-compose.yml -f docker-compose.mock.yml up -d db redis
+
+# 2) 建表 + 种子账号（admin/admin123、surveyor1/123456、reviewer1/123456）
+docker run --rm --network lailcs_default -v ${PWD}\backend:/app -w /app `
+  -e DATABASE_URL="postgresql+psycopg2://lailcs:changeme@db:5432/lailcs" -e PYTHONPATH=/app `
+  lailcs-backend:dev alembic upgrade head
+
+# 3) 起全部服务（mock 推理，无需 GPU）
+docker compose -f docker-compose.yml -f docker-compose.mock.yml up -d
+# 前端 http://localhost:3000   后端 http://localhost:8000/api/v1/health   文档 /docs
 ```
 
-## 合规红线
-`../droneseg` 参考仓库**无 LICENSE**——只读、学思路,所有落到本仓库的代码自己敲,
-注释里注明"参考 DroneSeg 的 XX 实现"。
+首次需构建后端镜像：`docker build --target base -t lailcs-backend:dev ./backend`（Dockerfile 已切国内 apt/pip 源）。
 
-## 验收锚点
-每阶段验收标准见 `../改造方案.md`(AC-01~08);评分对照见 `../团队分工方案.md` §6。
+### 跑测试与验收
+
+```powershell
+# 单元测试（期望 58 passed）
+docker run --rm --network lailcs_default -v ${PWD}\backend:/app -w /app `
+  -e DATABASE_URL="postgresql+psycopg2://lailcs:changeme@db:5432/lailcs" `
+  -e REDIS_URL="redis://redis:6379/0" -e PYTHONPATH=/app `
+  lailcs-backend:dev python -m pytest app/tests -q
+
+# 契约 §7 十三步端到端（期望 E2E OK）
+docker exec lailcs-backend-1 python /app/scripts/e2e_p0.py
+
+# 其它验收脚本：acceptance_b1.py（导出物）/ check_stats.py（统计）/ check_clip.py（裁剪）/ seed_users.py
+```
+
+---
+
+## 目录
+
+```
+backend/           FastAPI 后端（app/{routers,services,db,tasks,inference}、alembic、tests、scripts）
+frontend/          React 前端（src/{pages,components,api,stores,utils}）
+docs/              规格与团队文档
+  ├─ 00-api-contract.md    ← 32 接口契约（唯一规格源）
+  ├─ 00-backend-guide.md   ← 后端实现指南
+  ├─ 00-handoff-formats.md ← 前后端交接格式
+  └─ team/                 ← 分工方案、两份任务书、交接包说明
+training/          LoveDA 训练配置
+docker-compose.yml / docker-compose.mock.yml（无 GPU 的 override）
+```
+
+---
+
+## 协作方式
+
+- 分支：`main` 为稳定分支；个人在 `feat/<模块>` 上改，**提 PR 后由对方 review 再合并**，不要直接 push `main`。
+- 字段、错误码、状态码以 `docs/00-api-contract.md` 为准；对不上就是代码错，不是文档错。
+- 分层铁律：路由不写 SQL；面积只走 `fn_area_m2`（椭球面积）；写库只走 `sp_commit_version`；状态迁移只走 `app/task_state.py`。
+- 改了 `services/` 或 `tasks/` 之后**必须重启 worker**（celery 没有 `--reload`）。
+
+---
+
+## 合规红线
+
+- 权重必须用**公开 LoveDA 数据集**（MIT，7 类，5987 张）独立训练，不得复用比赛侧 AIC 权重。
+- 参考仓库 `droneseg`（无 LICENSE）**只读思路、禁止复制源码**；借鉴处注释注明"参考 DroneSeg 的 XX 实现"。
+- 仓库内不提交任何密钥、数据文件、模型权重（`.gitignore` 已覆盖）。
