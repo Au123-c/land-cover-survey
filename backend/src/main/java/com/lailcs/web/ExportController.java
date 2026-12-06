@@ -76,6 +76,8 @@ public class ExportController {
                                                   @PathVariable UUID taskId,
                                                   @RequestBody(required = false) ReportRequest body) {
         TaskRow task = tasks.getForView(principal, taskId);
+        // 报告是"结果"的呈现：只有 reviewing/done 才允许出（与查看多边形、统计、导出同一道门）
+        com.lailcs.common.TaskState.ensureAction(task, "read_result");
         ReportRequest req = body == null ? new ReportRequest(null, null) : body;
         int v = req.version() == null ? task.currentVersion() : req.version();
         ReportOut out = reports.create(task, v, req.mapSnapshot());

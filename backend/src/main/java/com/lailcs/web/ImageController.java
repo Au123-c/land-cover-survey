@@ -52,8 +52,7 @@ public class ImageController {
     }
 
     @DeleteMapping("/api/v1/images/{imageId}")
-    public ResponseEntity<Void> delete(@CurrentUser AuthPrincipal principal, @PathVariable UUID imageId)
-            throws IOException {
+    public ResponseEntity<Void> delete(@CurrentUser AuthPrincipal principal, @PathVariable UUID imageId) {
         var image = images.get(imageId);
         tasks.getForEdit(principal, image.taskId(), true);
         images.delete(imageId);

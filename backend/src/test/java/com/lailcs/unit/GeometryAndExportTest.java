@@ -1,0 +1,192 @@
+package com.lailcs.unit;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.lailcs.common.ApiException;
+import com.lailcs.config.AppProperties;
+import com.lailcs.repo.PolygonRepository.FeatureRow;
+import com.lailcs.service.ExportService;
+import com.lailcs.service.PolygonService;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.locationtech.jts.geom.Geometry;
+
+import java.time.OffsetDateTime;
+import java.util.List;
+import java.util.UUID;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * 几何校验 + 导出工具（GeoJSON / Shapefile / KML 的属性与文件名）。
+ *
+ * <p>GeoJSON 输入一律写 [经度, 纬度]；这里专门测"经纬度写反"会被拦下，
+ * 因为前端 Leaflet 是 [lat, lng]，这是本项目最容易出、且最难从现象上看出来的错。
+ */
+class GeometryAndExportTest {
+
+    private final ObjectMapper json = new ObjectMapper();
+    /** validate() 不碰仓储，传 null 即可（保持单测无容器、无 DB）。 */
+    private final PolygonService polygons = new PolygonService(null, null, new AppProperties(), json);
+    private final ExportService exports = new ExportService(json);
+
+    private JsonNode geo(String body) {
+        try {
+            return json.readTree(body);
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    private static final String SQUARE = """
+            {"type":"Polygon","coordinates":[[[120.0,30.0],[120.01,30.0],[120.01,30.01],[120.0,30.01],[120.0,30.0]]]}
+            """;
+
+    @Test
+    @DisplayName("普通 Polygon 会被统一成 MultiPolygon（DB 列类型是 MultiPolygon）")
+    void polygonBecomesMulti() {
+        Geometry g = polygons.validate(geo(SQUARE));
+        assertEquals("MultiPolygon", g.getGeometryType());
+        assertEquals(1, g.getNumGeometries());
+        assertTrue(g.isValid());
+    }
+
+    @Test
+    @DisplayName("MultiPolygon 原样通过")
+    void multiStaysMulti() {
+        String multi = """
+                {"type":"MultiPolygon","coordinates":[[[[120.0,30.0],[120.01,30.0],[120.01,30.01],[120.0,30.0]]]]}
+                """;
+        assertEquals("MultiPolygon", polygons.validate(geo(multi)).getGeometryType());
+    }
+
+    @Test
+    @DisplayName("非面要素（Point/LineString）→ 422 VALIDATION_ERROR")
+    void nonAreaRejected() {
+        ApiException e = assertThrows(ApiException.class,
+                () -> polygons.validate(geo("{\"type\":\"Point\",\"coordinates\":[120,30]}")));
+        assertEquals(422, e.getStatus());
+    }
+
+    @Test
+    @DisplayName("自相交（蝴蝶结）→ 422 GEOMETRY_INVALID")
+    void selfIntersectionRejected() {
+        String bowtie = """
+                {"type":"Polygon","coordinates":[[[120.0,30.0],[120.01,30.01],[120.01,30.0],[120.0,30.01],[120.0,30.0]]]}
+                """;
+        ApiException e = assertThrows(ApiException.class, () -> polygons.validate(geo(bowtie)));
+        assertEquals(422, e.getStatus());
+        assertEquals("GEOMETRY_INVALID", e.getCode());
+    }
+
+    @Test
+    @DisplayName("经纬度写反（纬度 120）→ 422，提示 [经度, 纬度]")
+    void swappedLatLngRejected() {
+        String swapped = """
+                {"type":"Polygon","coordinates":[[[30.0,120.0],[30.01,120.0],[30.01,120.01],[30.0,120.01],[30.0,120.0]]]}
+                """;
+        ApiException e = assertThrows(ApiException.class, () -> polygons.validate(geo(swapped)));
+        assertEquals(422, e.getStatus());
+        assertTrue(e.getMessage().contains("经度"), e.getMessage());
+    }
+
+    @Test
+    @DisplayName("零面积几何（所有点共线）→ 422")
+    void zeroAreaRejected() {
+        String line = """
+                {"type":"Polygon","coordinates":[[[120.0,30.0],[120.01,30.0],[120.02,30.0],[120.0,30.0]]]}
+                """;
+        ApiException e = assertThrows(ApiException.class, () -> polygons.validate(geo(line)));
+        assertEquals(422, e.getStatus());
+    }
+
+    @Test
+    @DisplayName("geometry 为 null → 422")
+    void nullRejected() {
+        assertThrows(ApiException.class, () -> polygons.validate(null));
+    }
+
+    // ---------------- 导出 ----------------
+
+    private FeatureRow row(int classId, String wktGeomJson) {
+        return new FeatureRow(UUID.randomUUID(), classId, 0.93, "manual", 171128.53,
+                2, "manual edit", OffsetDateTime.now(), null, null, wktGeomJson);
+    }
+
+    @Test
+    @DisplayName("GeoJSON：类型为 FeatureCollection，属性用 10 个短名")
+    void geojsonShape() throws Exception {
+        FeatureRow r = row(2, "{\"type\":\"MultiPolygon\",\"coordinates\":[[[[120.0,30.0],[120.01,30.0],[120.01,30.01],[120.0,30.0]]]]}");
+        var result = exports.export("geojson", "B1", 2, List.of(r), "EPSG:4326");
+        assertEquals("application/geo+json", result.mediaType());
+        assertTrue(result.filename().endsWith("_v2.geojson"), result.filename());
+        JsonNode root = json.readTree(result.body());
+        assertEquals("FeatureCollection", root.path("type").asText());
+        JsonNode props = root.path("features").get(0).path("properties");
+        for (String field : new String[]{"poly_id", "cls_id", "cls_name", "conf", "source",
+                "area_m2", "area_mu", "version", "mod_by", "mod_at"}) {
+            assertTrue(props.has(field), "缺属性 " + field);
+        }
+        assertEquals(2, props.path("cls_id").asInt());
+        assertEquals("建筑", props.path("cls_name").asText());
+    }
+
+    @Test
+    @DisplayName("KML：中文类名 + ExtendedData；EPSG:4526 → 422")
+    void kmlShapeAndCrsGuard() {
+        FeatureRow r = row(4, "{\"type\":\"MultiPolygon\",\"coordinates\":[[[[120.0,30.0],[120.01,30.0],[120.01,30.01],[120.0,30.0]]]]}");
+        var result = exports.export("kml", "B1", 1, List.of(r), "EPSG:4326");
+        String kml = new String(result.body(), java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue(kml.contains("<Placemark>"), "缺 Placemark");
+        assertTrue(kml.contains("水体"), "KML 名称必须是中文类名");
+        assertTrue(kml.contains("<ExtendedData>"), "缺 ExtendedData");
+        assertTrue(kml.contains("water") || kml.contains("cls_id"));
+
+        ApiException e = assertThrows(ApiException.class,
+                () -> exports.export("kml", "B1", 1, List.of(r), "EPSG:4526"));
+        assertEquals(422, e.getStatus());
+    }
+
+    @Test
+    @DisplayName("Shapefile：zip 内含 .shp/.shx/.dbf/.prj/.cpg，且 .cpg 是 UTF-8")
+    void shapefileZip() throws Exception {
+        FeatureRow r = row(3, "{\"type\":\"MultiPolygon\",\"coordinates\":[[[[120.0,30.0],[120.01,30.0],[120.01,30.01],[120.0,30.0]]]]}");
+        var result = exports.export("shapefile", "B1", 1, List.of(r), "EPSG:4326");
+        assertEquals("application/zip", result.mediaType());
+        try (var zin = new java.util.zip.ZipInputStream(new java.io.ByteArrayInputStream(result.body()))) {
+            var names = new java.util.ArrayList<String>();
+            var cpg = new StringBuilder();
+            java.util.zip.ZipEntry entry;
+            while ((entry = zin.getNextEntry()) != null) {
+                names.add(entry.getName());
+                if (entry.getName().endsWith(".cpg")) {
+                    cpg.append(new String(zin.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8));
+                }
+            }
+            for (String suffix : new String[]{".shp", ".shx", ".dbf", ".prj", ".cpg"}) {
+                assertTrue(names.stream().anyMatch(n -> n.endsWith(suffix)), "zip 缺 " + suffix + " -> " + names);
+            }
+            assertTrue(cpg.toString().contains("UTF-8"), "cpg 内容: " + cpg);
+        }
+    }
+
+    @Test
+    @DisplayName("Content-Disposition：ASCII 兜底 + RFC 5987 的 UTF-8 文件名")
+    void contentDisposition() {
+        String cd = ExportService.contentDisposition("测试任务_v2.geojson");
+        assertTrue(cd.startsWith("attachment;"), cd);
+        assertTrue(cd.contains("filename*=UTF-8''"), cd);
+        assertTrue(cd.contains("%20") || cd.contains("_v2"), cd);
+    }
+
+    @Test
+    @DisplayName("未知格式 → 422，不 500")
+    void unknownFormat() {
+        ApiException e = assertThrows(ApiException.class,
+                () -> exports.export("dwg", "B1", 1, List.of(), "EPSG:4326"));
+        assertEquals(422, e.getStatus());
+        assertEquals("VALIDATION_ERROR", e.getCode());
+    }
+}

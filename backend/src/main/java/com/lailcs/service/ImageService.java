@@ -171,12 +171,14 @@ public class ImageService {
         return new UploadResult(uploaded, failed);
     }
 
-    public void delete(UUID imageId) throws IOException {
+    public void delete(UUID imageId) {
         ImageRow row = get(imageId);
         images.delete(imageId);
-        Files.deleteIfExists(Path.of(row.filePath()));
+        // 先删库记录再删文件：Windows 上文件可能仍被别的线程/进程短暂占用（例如刚生成的预览），
+        // 此时不能让 DELETE 接口 500——记录已删，文件残留最多占点磁盘，下次同任务上传时会被同序号覆盖。
+        deleteWithRetry(Path.of(row.filePath()));
         if (row.previewPath() != null) {
-            Files.deleteIfExists(Path.of(row.previewPath()));
+            deleteWithRetry(Path.of(row.previewPath()));
         }
         long left = tasks.countImages(row.taskId());
         if (left == 0) {
@@ -191,13 +193,38 @@ public class ImageService {
         }
     }
 
+    /**
+     * 删除文件，失败重试几次。Windows 上刚写完的文件可能还残留句柄（杀毒/索引/GeoTools 缓存），
+     * 直接删会抛 FileSystemException；重试几次通常就过了，仍失败只记日志不抛。
+     */
+    private void deleteWithRetry(Path path) {
+        for (int attempt = 1; attempt <= 5; attempt++) {
+            try {
+                Files.deleteIfExists(path);
+                return;
+            } catch (IOException e) {
+                if (attempt == 5) {
+                    log.warn("删除文件失败（已重试 5 次，可能仍被占用）{}: {}", path, e.toString());
+                    return;
+                }
+                try {
+                    Thread.sleep(50L * attempt);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+            }
+        }
+    }
+
     // ---------------- GeoTIFF ----------------
 
     public Meta readMeta(File file) {
         GeoTiffReader reader = null;
+        GridCoverage2D coverage = null;
         try {
             reader = new GeoTiffReader(file);
-            GridCoverage2D coverage = reader.read(null);
+            coverage = reader.read(null);
             CoordinateReferenceSystem crs = coverage.getCoordinateReferenceSystem();
             if (crs == null) {
                 throw new ApiException(400, "IMAGE_NO_CRS", "影像缺少坐标系（CRS），无法定位");
@@ -225,6 +252,15 @@ public class ImageService {
         } catch (Exception e) {
             throw new ApiException(400, "IMAGE_FORMAT_INVALID", "无法解析该 GeoTIFF：" + e.getMessage());
         } finally {
+            // GeoTools 的 GridCoverage2D 会持有底层文件通道：只 dispose reader 在 Windows 上仍会锁住 .tif，
+            // 导致随后的 DELETE /images/{id} 删文件抛 FileSystemException（UploadIT 抓到的真实缺陷）。
+            if (coverage != null) {
+                try {
+                    coverage.dispose(true);
+                } catch (Exception ignore) {
+                    // 释放失败不影响元数据结果
+                }
+            }
             if (reader != null) {
                 reader.dispose();
             }
@@ -234,10 +270,12 @@ public class ImageService {
     /** 预览图：重投影到 EPSG:3857，最长边压到 2048，2%–98% 拉伸成 8 位 RGBA（nodata 透明）。 */
     public boolean makePreview(File src, File out) {
         GeoTiffReader reader = null;
+        GridCoverage2D coverage = null;
+        GridCoverage2D warped = null;
         try {
             reader = new GeoTiffReader(src);
-            GridCoverage2D coverage = reader.read(null);
-            GridCoverage2D warped = coverage;
+            coverage = reader.read(null);
+            warped = coverage;
             try {
                 CoordinateReferenceSystem mercator = CRS.decode("EPSG:3857", true);
                 if (!CRS.equalsIgnoreMetadata(coverage.getCoordinateReferenceSystem(), mercator)) {
@@ -309,6 +347,21 @@ public class ImageService {
             log.warn("生成预览失败 {}: {}", src, e.toString());
             return false;
         } finally {
+            // 同上：先释放重投影产物，再释放原始 coverage，最后 dispose reader，否则 .tif 句柄会残留
+            if (warped != null && warped != coverage) {
+                try {
+                    warped.dispose(true);
+                } catch (Exception ignore) {
+                    // ignore
+                }
+            }
+            if (coverage != null) {
+                try {
+                    coverage.dispose(true);
+                } catch (Exception ignore) {
+                    // ignore
+                }
+            }
             if (reader != null) {
                 reader.dispose();
             }

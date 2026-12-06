@@ -125,6 +125,14 @@
             <artifactId>spring-boot-starter-test</artifactId>
             <scope>test</scope>
         </dependency>
+        <!-- 接口测试要读取 401/409 的错误响应体：JDK 自带的 HttpURLConnection 在
+             "带请求体的 POST 收到 401" 时会抛 HttpRetryException（streaming mode 无法重试），
+             换 Apache HttpClient 才能拿到错误 JSON。 -->
+        <dependency>
+            <groupId>org.apache.httpcomponents.client5</groupId>
+            <artifactId>httpclient5</artifactId>
+            <scope>test</scope>
+        </dependency>
         <dependency>
             <groupId>org.testcontainers</groupId>
             <artifactId>postgresql</artifactId>
@@ -151,7 +159,42 @@
 
     <build>
         <finalName>lailcs-backend</finalName>
+        <resources>
+            <!-- 默认资源：src/main/resources（含 fonts/NotoSansSC-Regular.otf） -->
+            <resource>
+                <directory>src/main/resources</directory>
+            </resource>
+            <!--
+                把仓库根的 db/*.sql 打进 jar 的 db/ 下，供 DbInitializer 在空库时自举。
+                DDL 的唯一源仍然是仓库根 db/02-procedures.sql 等文件，这里只做打包复制，
+                避免出现"两份 SQL 各改一份"的漂移。Docker 构建时由本目录的 Dockerfile
+                把 db/ 复制到 /db（context 为仓库根），本地构建则直接用 ../db。
+            -->
+            <resource>
+                <directory>${project.basedir}/../db</directory>
+                <targetPath>db</targetPath>
+                <includes>
+                    <include>01-tables.sql</include>
+                    <include>02-procedures.sql</include>
+                </includes>
+            </resource>
+        </resources>
         <plugins>
+            <!--
+                surefire 默认只跑 *Test，集成测试类叫 *IT 会被静默跳过（一次 `mvn test` 看着全绿、
+                其实接口级用例一条没跑）。这里显式把 *IT 也纳入，让 `mvn test` 等于全量回归。
+                集成测试需要本机有 PostgreSQL/PostGIS（docker compose up -d db）。
+            -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <includes>
+                        <include>**/*Test.java</include>
+                        <include>**/*IT.java</include>
+                    </includes>
+                </configuration>
+            </plugin>
             <plugin>
                 <groupId>org.springframework.boot</groupId>
                 <artifactId>spring-boot-maven-plugin</artifactId>

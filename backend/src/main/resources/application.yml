@@ -12,7 +12,10 @@ spring:
     property-naming-strategy: SNAKE_CASE
     serialization:
       write-dates-as-timestamps: false
-    default-property-inclusion: non_null
+    # 契约 §3 明确写了哪些字段可以是 null（bbox / last_review / modified_by / eta_seconds ...），
+    # 所以用 always：null 字段照样输出 null，不能靠省略字段表达空值——
+    # 前端 TypeScript 类型是按字面字段写的，字段消失会变成 undefined 而不是 null。
+    default-property-inclusion: always
   datasource:
     url: ${DB_URL:jdbc:postgresql://db:5432/lailcs}
     username: ${DB_USER:lailcs}

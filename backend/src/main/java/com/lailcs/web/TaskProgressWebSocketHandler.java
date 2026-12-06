@@ -62,10 +62,19 @@ public class TaskProgressWebSocketHandler extends TextWebSocketHandler {
 
     @Override
     public void afterConnectionEstablished(WebSocketSession session) throws Exception {
-        UUID taskId = taskIdOf(session);
-        UUID userId = userIdOf(session);
+        UUID taskId;
+        UUID userId;
+        try {
+            taskId = taskIdOf(session);
+            userId = userIdOf(session);
+        } catch (RuntimeException e) {
+            // 未登录/令牌过期：必须自己关成 4401，否则异常冒到容器只会得到 1011（内部错误），
+            // 前端无法区分"该重新登录"和"服务端崩了"。
+            session.close(new CloseStatus(4401, "未登录或令牌无效"));
+            return;
+        }
         if (taskId == null || userId == null) {
-            session.close(CloseStatus.POLICY_VIOLATION);
+            session.close(new CloseStatus(4401, "未登录或令牌无效"));
             return;
         }
         var user = users.findById(userId).orElse(null);

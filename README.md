@@ -24,7 +24,7 @@
 | 推理（mock） | ✅ Java mock：8×8 网格、进度走 Redis pub/sub、回调落 `/data/results` |
 | 推理（真模型） | ⏳ mmseg/PyTorch 无法在 JVM 内运行，需 ONNX/TorchScript 或独立 Python 边车（课设允许降级） |
 | 前端 | ⏳ 10 个页面仍是壳，API 层与类型已就绪 |
-| 测试 | 🟡 有 `MakeTifTest`（生成测试 GeoTIFF）与 `scripts/e2e.ps1`（十三步验收），JUnit 覆盖待补 |
+| 测试 | ✅ **86 个用例全绿**（38 单元 + 48 接口级集成：认证/任务/上传/版本/统计/导出/WS/PDF），另有 `scripts/e2e.ps1` 十四步端到端验收 |
 | 训练 | ⏳ LoveDA 配置就绪，权重未训 |
 
 ---
@@ -57,17 +57,25 @@ docker compose up -d --build
 Maven 走阿里云镜像（`backend/Dockerfile` 里的 `MAVEN_MIRROR`，注意主机名是
 `maven.aliyun.com`；`mirrors.aliyun.com/repository/public` 对 Maven 路径返回 404）。
 
-### 跑契约 §7 十三步验收
+### 跑测试与端到端验收
 
 ```powershell
+# 一次性跑全部 86 个用例（单元 + 接口级集成）。集成测试需要本机 5432/6379 可达：
+#   docker compose up -d db redis
+cd backend; mvn test; cd ..
+# 期望：Tests run: 86, Failures: 0, Errors: 0
+
 # 先造一张测试 GeoTIFF（2048×1536，EPSG:32650）
 cd backend; mvn -q test -Dtest=MakeTifTest; cd ..
 
-# 十三步闭环：登录→建任务→上传→推理→进度→多边形增改删→统计→版本→审核→导出
+# 十四步闭环：登录→建任务→上传→推理→进度→多边形增改删→统计→版本→审核→导出→PDF 报告
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\e2e.ps1
-# 期望输出：E2E OK: 契约 §7 十三步闭环全部通过
+# 期望输出：E2E OK: 契约 §7 十三步闭环 + PDF 报告全部通过
 ```
 
+> 集成测试（`*IT`）默认会被 surefire 跳过，本项目在 `pom.xml` 里显式把 `**/*IT.java`
+> 加进 includes，所以 `mvn test` 就是全量回归，不会出现"看着全绿其实没跑接口"。
+>
 > `scripts/e2e.ps1` 是 UTF-8 **BOM** 文件：Windows PowerShell 5.1 读无 BOM 的
 > `.ps1` 会按 GBK 解码，中文注释会把字符串引号吃掉、脚本语法直接崩。
 

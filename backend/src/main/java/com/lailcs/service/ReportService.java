@@ -29,8 +29,10 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
@@ -49,6 +51,8 @@ public class ReportService {
 
     private static final Logger log = LoggerFactory.getLogger(ReportService.class);
     private static final String KEY = "report:";
+    /** 打包在 jar 里的中文字体，见 resources/fonts/。 */
+    private static final String CJK_FONT_RESOURCE = "/fonts/NotoSansSC-Regular.otf";
 
     private final StringRedisTemplate redis;
     private final StatsRepository stats;
@@ -145,6 +149,21 @@ public class ReportService {
         addRow(info, "生成时间", java.time.OffsetDateTime.now().toString(), head, body);
         doc.add(info);
 
+        // 地图截图（选填）：前端把当前地图 canvas 转 base64 PNG 传进来，直接嵌进报告
+        byte[] snapshot = decodeSnapshot(mapSnapshot);
+        if (snapshot != null) {
+            try {
+                com.lowagie.text.Image img = com.lowagie.text.Image.getInstance(snapshot);
+                img.scaleToFit(500, 320);
+                img.setAlignment(Element.ALIGN_CENTER);
+                doc.add(new Paragraph("调查区域示意图", head));
+                doc.add(img);
+                doc.add(new Paragraph(" ", body));
+            } catch (Exception e) {
+                log.warn("地图截图解析失败，忽略该图: {}", e.toString());
+            }
+        }
+
         List<ImageRow> imgs = images.listByTask(task.id());
         doc.add(new Paragraph("影像清单（" + imgs.size() + " 张）", head));
         PdfPTable imageTable = new PdfPTable(new float[]{2.4f, 1.2f, 1.2f, 1.2f});
@@ -180,6 +199,26 @@ public class ReportService {
         doc.close();
     }
 
+    /**
+     * 解析前端传来的地图截图：接受纯 base64，也接受 data:image/png;base64,xxx 形式。
+     * 空值返回 null（契约 §4.7 里 map_snapshot 是选填）。
+     */
+    private static byte[] decodeSnapshot(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        String text = raw.trim();
+        int comma = text.indexOf(',');
+        if (text.startsWith("data:") && comma > 0) {
+            text = text.substring(comma + 1);
+        }
+        try {
+            return java.util.Base64.getDecoder().decode(text);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
     private void addRow(PdfPTable table, String key, String value, Font head, Font body) {
         table.addCell(cell(key, head));
         table.addCell(cell(value == null ? "-" : value, body));
@@ -191,13 +230,45 @@ public class ReportService {
         return cell;
     }
 
-    /** 有 CJK 字体就用，没有就退 Helvetica（中文会丢，但报告仍能生成）。 */
+    /**
+     * 中文字体：优先用打包在 jar 里的 NotoSansSC（fonts/NotoSansSC-Regular.otf）。
+     *
+     * <p>为什么不直接用 "STSong-Light"：那是 PDF 阅读器内置的亚洲字体，OpenPDF 只写名字不嵌字体，
+     * 一旦阅读器没有该字体就整页变方块/空白（Chrome 内置 PDF 阅读器基本必现）。
+     * 自带 TTF/OTF 并用 IDENTITY_H + EMBEDDED 才能真正保证中文显示。
+     * 只有 classpath 里找不到字体时，才退回 Helvetica（英文可读，中文会丢，但不 500）。
+     */
     private Font font(float size, int style) {
-        try {
-            BaseFont bf = BaseFont.createFont("STSong-Light", "UniGB-UCS2-H", BaseFont.NOT_EMBEDDED);
-            return new Font(bf, size, style);
-        } catch (Exception e) {
-            return new Font(Font.HELVETICA, size, style);
+        BaseFont bf = cjkFont();
+        return bf == null ? new Font(Font.HELVETICA, size, style) : new Font(bf, size, style);
+    }
+
+    private static volatile BaseFont cjkCache;
+
+    private static BaseFont cjkFont() {
+        BaseFont local = cjkCache;
+        if (local != null) {
+            return local;
+        }
+        synchronized (ReportService.class) {
+            if (cjkCache != null) {
+                return cjkCache;
+            }
+            try (InputStream in = ReportService.class.getResourceAsStream(CJK_FONT_RESOURCE)) {
+                if (in == null) {
+                    log.warn("classpath 里没有 {}，PDF 中文将退化为英文类名", CJK_FONT_RESOURCE);
+                    return null;
+                }
+                // BaseFont 需要文件路径：把 classpath 资源落到临时文件（进程内一次）
+                Path tmp = Files.createTempFile("lailcs-cjk-", ".otf");
+                tmp.toFile().deleteOnExit();
+                Files.copy(in, tmp, StandardCopyOption.REPLACE_EXISTING);
+                cjkCache = BaseFont.createFont(tmp.toString(), BaseFont.IDENTITY_H, BaseFont.EMBEDDED);
+                return cjkCache;
+            } catch (Exception e) {
+                log.warn("加载中文字体失败，PDF 中文将退化为英文类名: {}", e.toString());
+                return null;
+            }
         }
     }
 }

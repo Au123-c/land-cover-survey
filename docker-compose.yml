@@ -29,7 +29,9 @@ services:
 
   backend:
     build:
-      context: ./backend
+      # 上下文是仓库根：pom 的 <resources> 需要 ../db，Dockerfile 里 COPY db /db
+      context: .
+      dockerfile: backend/Dockerfile
     image: lailcs-backend:dev
     depends_on:
       db:
@@ -94,6 +96,10 @@ services:
       REDIS_HOST: redis
       INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-internal-token}
       MODEL_VARIANT: ${MODEL_VARIANT:-mock}
+      # 后端用 snake_case 发 {inference_id, image_path, callback_url}。这里显式设置，
+      # 这样即使镜像里 application.yml 落后于源码（曾经因此 image_path 为 null → 500），
+      # 也能正确反序列化，不用为一个属性重建 14 分钟的镜像。
+      SPRING_JACKSON_PROPERTY_NAMING_STRATEGY: SNAKE_CASE
     ports:
       - "8001:8001"
     volumes:

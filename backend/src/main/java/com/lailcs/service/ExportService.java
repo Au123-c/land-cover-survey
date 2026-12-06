@@ -199,7 +199,11 @@ public class ExportService {
         SimpleFeatureTypeBuilder b = new SimpleFeatureTypeBuilder();
         b.setName("polygon");
         b.setCRS(DefaultGeographicCRS.WGS84);
-        b.add("the_geom", Geometry.class);
+        // 必须是具体的 MultiPolygon.class：Shapefile writer 只接受"具体几何类型"的 schema，
+        // 写成 Geometry.class 会在 createSchema 时抛
+        // "Cannot create a shapefile whose geometry type is class org.locationtech.jts.geom.Geometry"，
+        // 那样 SHP 导出每次都会 500。
+        b.add("the_geom", org.locationtech.jts.geom.MultiPolygon.class);
         b.add("poly_id", String.class);
         b.add("cls_id", Integer.class);
         b.add("cls_name", String.class);
@@ -215,6 +219,11 @@ public class ExportService {
 
     private org.geotools.api.feature.simple.SimpleFeature toSimpleFeature(FeatureRow row, int version) {
         Geometry geom = toJts(row.geomJson());
+        // schema 声明的 the_geom 是 MultiPolygon；DB 里也是 MultiPolygon，但历史数据/手工构造
+        // 可能是单个 Polygon，这里统一包一层，避免 SimpleFeatureBuilder 类型校验失败。
+        if (geom instanceof org.locationtech.jts.geom.Polygon poly) {
+            geom = poly.getFactory().createMultiPolygon(new org.locationtech.jts.geom.Polygon[]{poly});
+        }
         Object[] values = {
                 geom,
                 row.featureId().toString(),

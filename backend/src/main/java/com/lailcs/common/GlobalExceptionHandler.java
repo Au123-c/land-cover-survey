@@ -65,6 +65,23 @@ public class GlobalExceptionHandler {
                 .body(ErrorBody.of("METHOD_NOT_ALLOWED", "请求方法不支持", null));
     }
 
+    /**
+     * 存储过程 RAISE EXCEPTION 的业务错误码翻译。
+     *
+     * <p>不加这一条，sp_commit_version 抛的 VERSION_CONFLICT / GEOMETRY_INVALID 会被当成
+     * DataAccessException 一路冒到 500，契约要求的 409/422 全失效（乐观锁形同虚设）。
+     */
+    @ExceptionHandler(org.springframework.dao.DataAccessException.class)
+    public ResponseEntity<ErrorBody> handleDb(org.springframework.dao.DataAccessException e) {
+        ApiException mapped = DbErrors.translate(e);
+        if (mapped != null) {
+            return handleApi(mapped);
+        }
+        log.error("数据库访问异常", e);
+        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
+                .body(ErrorBody.of("INTERNAL_ERROR", "服务器内部错误", null));
+    }
+
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ErrorBody> handleUnexpected(Exception e, HttpServletRequest req) {
         log.error("未处理异常 {} {}", req.getMethod(), req.getRequestURI(), e);

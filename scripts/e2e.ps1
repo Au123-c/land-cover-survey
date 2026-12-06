@@ -119,4 +119,29 @@ if ($gj.features.Count -lt 1) { Fail '导出的 GeoJSON 没有要素' }
 Ok "导出 $($gj.features.Count) 个要素，$($cd)"
 Write-Host "  导出文件：$out"
 
-Write-Host "`nE2E OK: 契约 §7 十三步闭环全部通过" -ForegroundColor Green
+Section '第 14 步：PDF 报告（中文不能是方块 + 地图截图）'
+Add-Type -AssemblyName System.Drawing
+$bmp = New-Object System.Drawing.Bitmap 40,24
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+$g.Clear([System.Drawing.Color]::FromArgb(30,136,229))
+$g.Dispose()
+$ms = New-Object System.IO.MemoryStream
+$bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+$bmp.Dispose()
+$snap = [Convert]::ToBase64String($ms.ToArray())
+$ms.Dispose()
+
+$rep = Invoke-RestMethod -Method Post -Uri "$Base/tasks/$tid/report" -Headers $H -ContentType 'application/json' -Body (@{ version = $stats.version; map_snapshot = "data:image/png;base64,$snap" } | ConvertTo-Json)
+if ($rep.status -ne 'ready') { Fail "报告应同步生成完成，实际 $($rep.status)" }
+$pdf = Join-Path $env:TEMP ("lailcs-e2e-" + $tid + ".pdf")
+$code = curl.exe -s -o $pdf -w '%{http_code}' "$Base/tasks/$tid/report/$($rep.id)?download=1" -H "Authorization: Bearer $($login.access_token)"
+if ($code -ne '200') { Fail "下载报告应 200，实际 $code" }
+$bytes = [System.IO.File]::ReadAllBytes($pdf)
+$head = [System.Text.Encoding]::ASCII.GetString($bytes, 0, 5)
+if ($head -ne '%PDF-') { Fail "下载内容不是 PDF：$head" }
+$latin = [System.Text.Encoding]::GetEncoding(28591).GetString($bytes)
+if ($latin -notmatch '/FontFile[23]') { Fail 'PDF 未内嵌字体，中文在阅读器里会是方块' }
+if ($latin -notmatch '/Subtype\s*/Image') { Fail 'PDF 里没有地图截图' }
+Ok "PDF 报告 $([math]::Round($bytes.Length/1KB,1)) KB：已内嵌中文字体、含地图截图"
+
+Write-Host "`nE2E OK: 契约 §7 十三步闭环 + PDF 报告全部通过" -ForegroundColor Green
