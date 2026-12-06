@@ -23,6 +23,8 @@ services:
       BACKEND_INTERNAL_URL: http://backend:8000
       INFERENCE_URL: http://inference:8001
       MODEL_VARIANT: mock
+      # P1 重叠裁剪开关：默认关；验收重叠处理时用 $env:CLIP_ENABLED='true' 重建 backend
+      CLIP_ENABLED: ${CLIP_ENABLED:-false}
 
   inference:
     build:

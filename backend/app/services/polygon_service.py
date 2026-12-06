@@ -12,6 +12,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.errors import geometry_invalid, map_db_error, not_found, validation_error
 from app.schemas import PolygonFeature, PolygonProps, UserBrief
 
@@ -235,6 +236,9 @@ def create_polygon(
                 "class_id": int(class_id),
                 "geometry": geometry,
                 "source": "manual",
+                "reason": reason,
+                # P1：CLIP_ENABLED=true 时让存储过程从相邻多边形里扣掉重叠部分
+                "clip": settings.CLIP_ENABLED,
             }
         ],
     )
