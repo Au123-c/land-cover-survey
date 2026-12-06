@@ -105,6 +105,26 @@ def _publish(inference_id: str, done: int, total: int, patch_index: int) -> None
         pass
 
 
+def _world_box(ds, col_off: int, row_off: int, width: float, height: float):
+    """像素矩形 → 影像 CRS 下的世界坐标矩形。
+
+    必须走 ds.transform（Affine）：直接把像素坐标当米数会让所有多边形落在
+    经度 0 附近（实测出现过 [112.5, 0.0138] 这种荒谬坐标）。
+    """
+    tf = ds.transform
+    xs, ys = [], []
+    for col, row in (
+        (col_off, row_off),
+        (col_off + width, row_off),
+        (col_off + width, row_off + height),
+        (col_off, row_off + height),
+    ):
+        x, y = tf * (col, row)
+        xs.append(x)
+        ys.append(y)
+    return box(min(xs), min(ys), max(xs), max(ys))
+
+
 def _patch_features(ds, row_off: int, col_off: int, width: int, height: int) -> list[dict]:
     """一个 patch 内 8×8 随机分类，同类合并后返回 GeoJSON features（4326，class 1..7）。"""
     rng = np.random.default_rng()
@@ -119,7 +139,7 @@ def _patch_features(ds, row_off: int, col_off: int, width: int, height: int) -> 
             px0 = col_off + gx * cell_w
             py0 = row_off + gy * cell_h
             buckets.setdefault(native, []).append(
-                box(px0, py0, px0 + cell_w, py0 + cell_h)
+                _world_box(ds, px0, py0, cell_w, cell_h)
             )
 
     features = []

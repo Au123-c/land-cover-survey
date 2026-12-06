@@ -56,10 +56,13 @@ for module in (
     versions,
     stats,
     exports,
-    internal,
     users,
 ):
     app.include_router(module.router, prefix=settings.API_PREFIX)
+
+# 内部回调不挂 /api/v1：契约 §5 的地址就是 POST /internal/infer/{id}/done，
+# 只有 inference 容器调，靠 X-Internal-Token 认证，不属于对外 API。
+app.include_router(internal.router)
 
 
 @app.on_event("startup")

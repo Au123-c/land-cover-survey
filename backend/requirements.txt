@@ -10,6 +10,9 @@ psycopg2-binary==2.9.9
 
 # 异步任务
 celery==5.4.0
+# kombu 5.7 起要求 redis-py>=6.1（kombu 的 Redis transport 直接拒绝 5.x），
+# 而 celery 5.4.0 是配 kombu 5.4 发布的，这里锁回 5.4.2 与 redis 5.0.4 匹配。
+kombu==5.4.2
 redis==5.0.4
 
 # 推理链路(业务侧调用/矢量化)
@@ -38,6 +41,8 @@ bcrypt==4.0.1
 python-multipart==0.0.9
 python-dotenv==1.0.1
 websockets==12.0
+# worker 调推理服务、inference 服务回调 backend 都用 requests（同步调用，不用 httpx）
+requests==2.32.3
 
 # 测试
 pytest==8.2.0

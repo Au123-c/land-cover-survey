@@ -1,4 +1,4 @@
-version: '3.8'
+﻿version: '3.8'
 
 services:
   db:
@@ -38,7 +38,7 @@ services:
     ports: ["8000:8000"]
     volumes:
       - ./backend:/app
-      - uploads:/data/uploads
+      - data:/data
     healthcheck:
       # python:3.10-slim 无 curl,用 urllib 探活(/docs 可访问即 FastAPI 已就绪)
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/docs')"]
@@ -65,7 +65,7 @@ services:
     ports: ["8001:8001"]
     volumes:
       - ./models:/app/models
-      - uploads:/data/uploads   # 必须与 backend 共享:推理服务要读上传的影像(handoff §1 image_path)
+      - data:/data   # 与 backend/worker 共享:要读上传的影像(handoff §1)，要写 /data/results
 
   worker:
     build:
@@ -81,7 +81,7 @@ services:
       backend: { condition: service_healthy }
     volumes:
       - ./backend:/app
-      - uploads:/data/uploads
+      - data:/data
 
   frontend:
     build: ./frontend
@@ -110,4 +110,4 @@ services:
 
 volumes:
   pgdata:
-  uploads:
+  data:

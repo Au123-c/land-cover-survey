@@ -195,7 +195,9 @@ def commit(
                 "base_version": int(base_version),
                 "change_type": change_type,
                 "change_log": change_log,
-                "user_id": str(user_id),
+                # AI 推理写入时没有操作人（存储过程允许 p_user_id 为 NULL），
+                # 这里必须显式留 NULL，不能 str(None) 变成 'None' 塞给 uuid 列
+                "user_id": None if user_id is None else str(user_id),
                 "ops": json.dumps(ops, ensure_ascii=False),
             },
         ).one()

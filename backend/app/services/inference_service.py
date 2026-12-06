@@ -7,6 +7,7 @@
 - 全部影像成功后合并成一个版本（change_type=ai_infer）再转 reviewing
 """
 import json
+import logging
 import math
 from datetime import datetime, timezone
 from uuid import UUID, uuid4
@@ -18,6 +19,8 @@ from app.db.models import Image, Inference, Task
 from app.errors import AppError, not_found
 from app.schemas import ProgressImage, ProgressOut, StatsOut  # noqa: F401  (StatsOut 仅为类型示意)
 from app.task_state import ensure_action, transition
+
+logger = logging.getLogger(__name__)
 
 ACTIVE = ("queued", "running")
 
@@ -90,9 +93,12 @@ def _aggregate_status(rows: list[Inference], task_status: str) -> str | None:
         return "failed"
     if "cancelled" in statuses:
         return "cancelled"
-    if task_status == "reviewing" or all(s == "succeeded" for s in statuses):
-        return "succeeded"
-    return "succeeded"
+    if all(s == "succeeded" for s in statuses):
+        # 契约 §4.4：所有影像都写库完成、任务也已转 reviewing 才算 succeeded。
+        # 中间那一小段（结果已回写、commit_results 还没提交版本）必须仍报 running，
+        # 否则前端会在版本号还是 0 的时候就以为推理结束了（实测踩到过）。
+        return "succeeded" if task_status == "reviewing" else "running"
+    return None
 
 
 def get_progress(db: Session, task: Task) -> ProgressOut:
@@ -214,12 +220,15 @@ def commit_results(db: Session, task: Task, batch_id: UUID, change_log: str | No
     ops: list[dict] = []
     for row in rows:
         if not row.result_path:
+            logger.warning("inference %s 没有 result_path，跳过", row.id)
             continue
         try:
             with open(row.result_path, "r", encoding="utf-8") as fh:
                 payload = json.load(fh)
-        except OSError:
-            continue
+        except OSError as exc:
+            # 文件读不到通常意味着 worker 与 backend/inference 没有共享 /data 卷，
+            # 静默 continue 会写出版本号为 0 的空结果，这里必须显式失败
+            raise RuntimeError(f"读取推理结果失败 {row.result_path}: {exc}") from exc
         for feature in payload.get("features", []):
             props = feature.get("properties") or {}
             if not props.get("class_id"):
@@ -234,6 +243,9 @@ def commit_results(db: Session, task: Task, batch_id: UUID, change_log: str | No
                     "source": "ai",
                 }
             )
+
+    if rows and not ops:
+        raise RuntimeError("推理结果为空：没有任何可落库的图斑")
 
     version = task.current_version
     if ops:
