@@ -2,12 +2,11 @@
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.db.models import User
 from app.deps import get_current_user, get_db
-from app.errors import not_found
+from app.errors import validation_error
 from app.schemas import (
     PolygonCollection,
     PolygonCreate,
@@ -27,28 +26,15 @@ def _parse_bbox(raw: str | None) -> list[float] | None:
     try:
         parts = [float(x) for x in raw.split(",")]
     except ValueError:
-        from app.errors import validation_error
-
         raise validation_error("bbox 格式应为 minx,miny,maxx,maxy")
     if len(parts) != 4:
-        from app.errors import validation_error
-
         raise validation_error("bbox 需要 4 个数字")
     return parts
 
 
 def _task_of_polygon(db: Session, polygon_id: UUID) -> UUID:
     # 对外暴露的 id 是 feature_id（跨版本稳定），不是行主键 polygons.id
-    task_id = db.execute(
-        text(
-            "SELECT task_id FROM polygons "
-            "WHERE feature_id = :id AND valid_to IS NULL LIMIT 1"
-        ),
-        {"id": str(polygon_id)},
-    ).scalar_one_or_none()
-    if task_id is None:
-        raise not_found("多边形")
-    return task_id
+    return polygon_service.task_id_of_feature(db, polygon_id)
 
 
 @router.get(

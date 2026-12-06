@@ -106,6 +106,24 @@ def get_feature(db: Session, task_id: UUID, version: int, feature_id: UUID) -> P
     return found[0]
 
 
+def task_id_of_feature(db: Session, feature_id: UUID) -> UUID:
+    """按对外 ID（feature_id）反查所属任务。
+
+    对外暴露的多边形 id 是 feature_id（跨版本稳定），不是行主键 polygons.id；
+    用行主键查会让 PATCH/DELETE /polygons/{id} 全部 404。
+    """
+    task_id = db.execute(
+        text(
+            "SELECT task_id FROM polygons "
+            "WHERE feature_id = :id AND valid_to IS NULL LIMIT 1"
+        ),
+        {"id": str(feature_id)},
+    ).scalar_one_or_none()
+    if task_id is None:
+        raise not_found("多边形")
+    return task_id
+
+
 # ---------------------------------------------------------------- 校验
 
 

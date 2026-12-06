@@ -20,8 +20,11 @@ db_url = "postgresql+psycopg2://{user}:{pwd}@{host}:{port}/{db}".format(
 )
 config.set_main_option("sqlalchemy.url", db_url)
 
-# TODO(D): target_metadata = Base.metadata(app/db/models.py 完成后接上)
-target_metadata = None
+from app.db.models import Base
+
+# 目前迁移全部手写（DDL 以 db/schema/01-tables.sql 为唯一源），target_metadata 只给
+# 后续 `alembic revision --autogenerate` 用，不影响现有 upgrade 流程。
+target_metadata = Base.metadata
 
 
 def run_migrations_offline() -> None:

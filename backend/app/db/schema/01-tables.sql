@@ -129,8 +129,19 @@ CREATE TABLE reviews (
 );
 CREATE INDEX idx_reviews_task ON reviews(task_id, created_at DESC);
 
--- 面积计算收敛到一个函数里，属性卡、统计、导出、报告全部调用它，保证数值一致
+-- 面积计算收敛到一个函数里，属性卡、统计、导出、报告全部调用它，保证数值一致。
+--
+-- 为什么不用 ST_Area(ST_Transform(g,4526))：4526 是 CGCS2000 3° 带高斯投影（中央经线 114°E），
+-- 离中央经线越远面积偏差越大。同样的 0.01°×0.01° 方块实测（与椭球面积对比）：
+--   114°E 30.5°N  0.00%   120°E 30°N  +0.83%   100°E 25°N  +5.08%   87.6°E 43.8°N  +11.52%
+-- 即测区不在 114°E 附近时面积会系统性偏大，统计结果不可用，所以改成椭球面积（WGS84 geography）。
+-- 若确实需要平面投影面积（例如与某份 4526 成果对齐），单独调 fn_area_m2_projected()。
 CREATE OR REPLACE FUNCTION fn_area_m2(g geometry) RETURNS double precision
+LANGUAGE sql IMMUTABLE AS $$
+    SELECT ST_Area(g::geography)::double precision;
+$$;
+
+CREATE OR REPLACE FUNCTION fn_area_m2_projected(g geometry) RETURNS double precision
 LANGUAGE sql IMMUTABLE AS $$
     SELECT ST_Area(ST_Transform(g, 4526));
 $$;

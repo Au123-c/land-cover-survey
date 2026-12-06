@@ -8,10 +8,12 @@
 BEGIN;
 
 -- 种子账号（bcrypt rounds=12，passlib 可直接校验 pgcrypto 产出的 $2a$ 哈希）
+-- ON CONFLICT：alembic 迁移已经写过种子时不能重复插（整段最后会 ROLLBACK）
 INSERT INTO users (username, password_hash, display_name, role)
 VALUES ('admin',     crypt('admin123', gen_salt('bf', 12)), '管理员',   'admin'),
        ('surveyor1', crypt('123456',   gen_salt('bf', 12)), '调查员1', 'surveyor'),
-       ('reviewer1', crypt('123456',   gen_salt('bf', 12)), '审核员1', 'reviewer');
+       ('reviewer1', crypt('123456',   gen_salt('bf', 12)), '审核员1', 'reviewer')
+ON CONFLICT (username) DO NOTHING;
 
 DO $$
 DECLARE

@@ -9,7 +9,7 @@ from pathlib import Path
 from alembic import op
 
 revision = "0002_v1_baseline"
-down_revision = "0001_initial"
+down_revision = "0001"
 
 _APP_DIR = Path(__file__).resolve().parents[2]          # backend/app
 _TABLES_SQL = _APP_DIR / "db" / "schema" / "01-tables.sql"
@@ -20,12 +20,7 @@ _DROP_FUNCS = (
     "DROP FUNCTION IF EXISTS sp_commit_version(uuid,text,text,uuid,jsonb) CASCADE",
     "DROP FUNCTION IF EXISTS sp_recalc_task_stats(uuid,int) CASCADE",
     "DROP FUNCTION IF EXISTS fn_area_m2(geometry) CASCADE",
-)
-
-_SEED_USERS = (
-    ("admin", "admin123", "管理员", "admin"),
-    ("surveyor1", "123456", "调查员1", "surveyor"),
-    ("reviewer1", "123456", "审核员1", "reviewer"),
+    "DROP FUNCTION IF EXISTS fn_area_m2_projected(geometry) CASCADE",
 )
 
 
@@ -51,14 +46,10 @@ def upgrade() -> None:
     _run_sql_file(_TABLES_SQL)
     _run_sql_file(_PROCEDURES_SQL)
 
-    from passlib.context import CryptContext
-    pwd = CryptContext(schemes=["bcrypt"], bcrypt__rounds=12)
-    for username, plain, display_name, role in _SEED_USERS:
-        op.execute(
-            "INSERT INTO users (username, password_hash, display_name, role) VALUES (%s, %s, %s, %s)"
-            " ON CONFLICT (username) DO NOTHING",
-            (username, pwd.hash(plain), display_name, role),
-        )
+    # 种子账号定义在 app/db/seed.py（pytest 重建表后也调同一个函数，避免两处漂移）
+    from app.db.seed import seed_users
+
+    seed_users(op.get_bind())
 
 
 def downgrade() -> None:

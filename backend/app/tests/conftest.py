@@ -40,11 +40,14 @@ def _exec_file(conn, path: Path) -> None:
 @pytest.fixture(scope="session", autouse=True)
 def _prepare_schema():
     from app.db.database import engine
+    from app.db.seed import seed_users
 
     with engine.begin() as conn:
         conn.exec_driver_sql(RESET_SQL)
         _exec_file(conn, SCHEMA_SQL)
         _exec_file(conn, PROC_SQL)
+        # 重建表会把迁移灌的种子账号一起删掉，测试库留在库里方便人工验收时重新补上
+        seed_users(conn)
     yield
 
 
