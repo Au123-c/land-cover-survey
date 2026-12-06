@@ -24,7 +24,7 @@
 | 推理（mock） | ✅ Java mock：8×8 网格、进度走 Redis pub/sub、回调落 `/data/results` |
 | 推理（真模型） | ⏳ mmseg/PyTorch 无法在 JVM 内运行，需 ONNX/TorchScript 或独立 Python 边车（课设允许降级） |
 | 前端 | ⏳ 10 个页面仍是壳，API 层与类型已就绪 |
-| 测试 | ✅ **86 个用例全绿**（38 单元 + 48 接口级集成：认证/任务/上传/版本/统计/导出/WS/PDF），另有 `scripts/e2e.ps1` 十四步端到端验收 |
+| 测试 | ✅ **99 个用例全绿**（38 单元 + 61 接口级集成：认证/任务/上传/版本/统计/导出/WS/PDF/错误路径），另有 `scripts/e2e.ps1` 十四步端到端验收 |
 | 训练 | ⏳ LoveDA 配置就绪，权重未训 |
 
 ---
@@ -60,10 +60,10 @@ Maven 走阿里云镜像（`backend/Dockerfile` 里的 `MAVEN_MIRROR`，注意�
 ### 跑测试与端到端验收
 
 ```powershell
-# 一次性跑全部 86 个用例（单元 + 接口级集成）。集成测试需要本机 5432/6379 可达：
+# 一次性跑全部 99 个用例（单元 + 接口级集成）。集成测试需要本机 5432/6379 可达：
 #   docker compose up -d db redis
 cd backend; mvn test; cd ..
-# 期望：Tests run: 86, Failures: 0, Errors: 0
+# 期望：Tests run: 99, Failures: 0, Errors: 0
 
 # 先造一张测试 GeoTIFF（2048×1536，EPSG:32650）
 cd backend; mvn -q test -Dtest=MakeTifTest; cd ..
