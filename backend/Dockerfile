@@ -1,51 +1,26 @@
-# === 基础镜像:Python 3.10 + 系统依赖 ===
-FROM python:3.10.12-slim AS base
+# syntax=docker/dockerfile:1
+# 国内构建加速：Maven Central 直连只有 ~3 KB/s，阿里云镜像 ~500 KB/s 起
+# 需要切回官方源：docker build --build-arg MAVEN_MIRROR=repo.maven.apache.org
+# 注意镜像地址是 maven.aliyun.com（maven.aliyun.com/repository/public），
+# 不是 mirrors.aliyun.com/repository/public —— 后者对 Maven 路径返回 404。
 
-# 构建期源加速:国内网络直连 deb.debian.org / pypi.org 常常只有几十 KB/s。
-# 需要走官方源时:docker build --build-arg APT_MIRROR=deb.debian.org \
-#                              --build-arg PIP_INDEX_URL=https://pypi.org/simple ...
-ARG APT_MIRROR=mirrors.aliyun.com
-ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
-ENV PIP_INDEX_URL=${PIP_INDEX_URL} \
-    PIP_DISABLE_PIP_VERSION_CHECK=1
-
-RUN if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
-        sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
+FROM maven:3.9-eclipse-temurin-17 AS build
+ARG MAVEN_MIRROR=maven.aliyun.com
+WORKDIR /build
+COPY pom.xml ./
+COPY src ./src
+RUN mkdir -p /root/.m2 && \
+    if [ -n "${MAVEN_MIRROR}" ]; then \
+        printf '<settings><mirrors><mirror><id>cn</id><mirrorOf>central</mirrorOf><url>https://%s/repository/public/</url></mirror></mirrors></settings>' "${MAVEN_MIRROR}" > /root/.m2/settings.xml; \
     fi && \
-    apt-get update && apt-get install -y --no-install-recommends \
-    libgeos-dev libproj-dev proj-bin libgdal-dev gdal-bin \
-    libpq-dev gcc g++ curl \
-    && rm -rf /var/lib/apt/lists/*
+    mvn -B -q package -DskipTests
 
+FROM eclipse-temurin:17-jre
 WORKDIR /app
-
-# 依赖分层(利用 Docker 缓存)
-COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
-
-COPY . .
-
+ENV JAVA_OPTS="-XX:MaxRAMPercentage=75 -Djava.awt.headless=true"
+COPY --from=build /build/target/lailcs-backend.jar /app/app.jar
+RUN mkdir -p /data/uploads /data/previews /data/results /data/reports
 EXPOSE 8000
-
-# 开发模式:uvicorn + reload
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
-
-# === AI 推理镜像:在 base 上叠加 PyTorch / mmseg(加载 .pth 推理) ===
-# 注:课程侧使用本课设在公开 LoveDA 上独立训出的 ConvNeXt-B + UPerNet 权重。
-# GPU 不可用时 MODEL_VARIANT 设为 mock 或 cpu,deploy.gpu 段在 compose 中注释。
-FROM base AS inference
-
-# torch + mmseg 在 requirements-gpu.txt 中(体积大,单独分层)
-COPY requirements-gpu.txt .
-# 注意: || 吞掉安装失败继续构建 —— B 构建后必须检查日志;
-# 若 GPU 依赖未装上,运行时须显式覆盖 MODEL_VARIANT=mock(compose inference 服务加 environment),
-# 否则 loveda 分支 import mmseg 会在首次 /infer 时才报错
-RUN pip install --no-cache-dir -r requirements-gpu.txt || \
-    echo "[WARN] GPU 依赖安装失败,回退 CPU/mock 模式"
-
-ENV MODEL_CONFIG=/app/models/loveda_convnext_base_upernet_768.py \
-    MODEL_PATH=/app/models/convnext_base_loveda_best_mIoU.pth \
-    MODEL_VARIANT=loveda
-
-EXPOSE 8001
-CMD ["uvicorn", "app.inference.server:app", "--host", "0.0.0.0", "--port", "8001"]
+# "$@" 让 compose 的 command 附加参数（如 --spring.profiles.active=worker）真正传给 java；
+# 少了它，java 只会看到 $0/$1，worker 会退化成再起一个 Web 进程占 8000 端口。
+ENTRYPOINT ["sh", "-c", "exec java $JAVA_OPTS -jar /app/app.jar \"$@\"", "lailcs"]

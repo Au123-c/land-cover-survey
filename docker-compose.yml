@@ -1,112 +1,115 @@
-﻿version: '3.8'
+name: lailcs
 
 services:
   db:
     image: postgis/postgis:15-3.3
     environment:
-      POSTGRES_USER: lailcs
-      POSTGRES_PASSWORD: ${DB_PASSWORD}
-      POSTGRES_DB: lailcs
-    ports: ["5432:5432"]
+      POSTGRES_USER: ${POSTGRES_USER:-lailcs}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD 必须设置}
+      POSTGRES_DB: ${POSTGRES_DB:-lailcs}
+    ports:
+      - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U lailcs"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-lailcs} -d ${POSTGRES_DB:-lailcs}"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
 
   redis:
     image: redis:7.2-alpine
-    ports: ["6379:6379"]
+    ports:
+      - "6379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
-      interval: 10s
+      interval: 3s
       timeout: 3s
-      retries: 5
+      retries: 30
 
   backend:
     build:
       context: ./backend
-      target: base
-    env_file:
-      - path: ./backend/.env
-        required: false
+    image: lailcs-backend:dev
     depends_on:
-      db: { condition: service_healthy }
-      redis: { condition: service_healthy }
-    ports: ["8000:8000"]
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DB_URL: jdbc:postgresql://db:5432/${POSTGRES_DB:-lailcs}
+      DB_USER: ${POSTGRES_USER:-lailcs}
+      DB_PASSWORD: ${DB_PASSWORD}
+      REDIS_HOST: redis
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-internal-token}
+      INFERENCE_URL: http://inference:8001
+      BACKEND_INTERNAL_URL: http://backend:8000
+      MODEL_VARIANT: ${MODEL_VARIANT:-mock}
+      JWT_SECRET: ${JWT_SECRET:-dev-secret-change-me-please-32bytes-min}
+      CLIP_ENABLED: ${CLIP_ENABLED:-false}
+    ports:
+      - "8000:8000"
     volumes:
-      - ./backend:/app
       - data:/data
     healthcheck:
-      # python:3.10-slim 无 curl,用 urllib 探活(/docs 可访问即 FastAPI 已就绪)
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/docs')"]
-      interval: 10s
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8000/api/v1/health || exit 1"]
+      interval: 5s
       timeout: 5s
-      retries: 5
+      retries: 30
+
+  worker:
+    image: lailcs-backend:dev
+    depends_on:
+      backend:
+        condition: service_started
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    # 用 entrypoint 覆写：镜像 ENTRYPOINT 是 sh -c，command 会被当位置参数吞掉，
+    # 不覆写的话 worker 会退化成再起一个 Web 进程去抢 8000 端口。
+    entrypoint: ["sh", "-c", "exec java $JAVA_OPTS -jar /app/app.jar --spring.profiles.active=worker"]
+    environment:
+      DB_URL: jdbc:postgresql://db:5432/${POSTGRES_DB:-lailcs}
+      DB_USER: ${POSTGRES_USER:-lailcs}
+      DB_PASSWORD: ${DB_PASSWORD}
+      REDIS_HOST: redis
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-internal-token}
+      INFERENCE_URL: http://inference:8001
+      BACKEND_INTERNAL_URL: http://backend:8000
+      MODEL_VARIANT: ${MODEL_VARIANT:-mock}
+      # worker 也会实例化 JwtService（校验 token 用），secret 必须与 backend 一致且 ≥32 字节
+      JWT_SECRET: ${JWT_SECRET:-dev-secret-change-me-please-32bytes-min}
+      CLIP_ENABLED: ${CLIP_ENABLED:-false}
+      # 同一个仓库里的 server.port 配置在 worker 形态下不生效（不启 Web），这里显式关掉
+      SERVER_PORT: "8000"
+    volumes:
+      - data:/data
 
   inference:
     build:
-      context: ./backend
-      target: inference
-    env_file:
-      - path: ./backend/.env
-        required: false
-    # 无 NVIDIA GPU 时注释掉 deploy 段;若构建日志显示 GPU 依赖安装失败,
-    # 还须在此加 environment: MODEL_VARIANT=mock(镜像默认 loveda,无 mmseg 会在推理时报错)
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: 1
-              capabilities: [gpu]
-    ports: ["8001:8001"]
+      context: ./inference
+    image: lailcs-inference:dev
+    environment:
+      REDIS_HOST: redis
+      INTERNAL_TOKEN: ${INTERNAL_TOKEN:-dev-internal-token}
+      MODEL_VARIANT: ${MODEL_VARIANT:-mock}
+    ports:
+      - "8001:8001"
     volumes:
-      - ./models:/app/models
-      - data:/data   # 与 backend/worker 共享:要读上传的影像(handoff §1)，要写 /data/results
-
-  worker:
-    build:
-      context: ./backend
-      target: base
-    command: celery -A app.tasks.celery_app:celery_app worker --loglevel=info
-    env_file:
-      - path: ./backend/.env
-        required: false
-    depends_on:
-      redis: { condition: service_healthy }
-      db: { condition: service_healthy }
-      backend: { condition: service_healthy }
-    volumes:
-      - ./backend:/app
       - data:/data
+    depends_on:
+      redis:
+        condition: service_healthy
 
   frontend:
-    build: ./frontend
-    ports: ["3000:80"]
+    build:
+      context: ./frontend
+    image: lailcs-frontend:dev
+    ports:
+      - "3000:80"
     depends_on:
-      backend: { condition: service_healthy }
-
-  # 可选:容器内 cron 每日备份(免宿主机 crontab)。
-  # 若启用,backup_db.sh 需挂载 docker.sock 或改直连 pg_dump -h db;
-  # 推荐生产用宿主机 crontab(见 代码实现.md §7.2/§7.3)。
-  # db-backup:
-  #   image: alpine:3.19
-  #   depends_on: [db]
-  #   volumes:
-  #     - ./scripts/backup_db.sh:/opt/backup_db.sh:ro
-  #     - ./backups:/opt/lailcs/backups
-  #     - ./logs:/opt/lailcs/logs
-  #   environment:
-  #     POSTGRES_USER: ${POSTGRES_USER:-lailcs}
-  #     POSTGRES_DB: ${POSTGRES_DB:-lailcs}
-  #   entrypoint: |
-  #     sh -c 'apk add --no-cache docker-cli bash >/dev/null &&
-  #            chmod +x /opt/backup_db.sh &&
-  #            echo "0 2 * * * /opt/backup_db.sh >> /opt/lailcs/logs/backup.log 2>&1" | crontab - &&
-  #            crond -f -l 2'
+      - backend
 
 volumes:
   pgdata:

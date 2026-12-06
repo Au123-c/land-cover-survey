@@ -3,7 +3,13 @@ backend/.env
 *.env
 !.env.example
 
-# Python
+# Java / Maven
+target/
+*.class
+*.jar
+!.mvn/wrapper/maven-wrapper.jar
+
+# Python（历史实现已移到 legacy/python-backend 分支，保留规则防误提交）
 __pycache__/
 *.pyc
 .venv/

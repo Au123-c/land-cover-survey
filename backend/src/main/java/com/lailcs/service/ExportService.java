@@ -1,0 +1,330 @@
+package com.lailcs.service;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.lailcs.common.ApiException;
+import com.lailcs.common.Classes;
+import com.lailcs.dto.PolygonDtos.PolygonFeature;
+import com.lailcs.repo.PolygonRepository.FeatureRow;
+import org.geotools.data.collection.ListFeatureCollection;
+import org.geotools.data.shapefile.ShapefileDataStore;
+import org.geotools.data.shapefile.ShapefileDataStoreFactory;
+import org.geotools.data.simple.SimpleFeatureCollection;
+import org.geotools.data.simple.SimpleFeatureIterator;
+import org.geotools.feature.simple.SimpleFeatureTypeBuilder;
+import org.geotools.referencing.crs.DefaultGeographicCRS;
+import org.locationtech.jts.geom.Geometry;
+import org.springframework.stereotype.Service;
+
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.IOException;
+import java.io.OutputStream;
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+
+/**
+ * 导出：GeoJSON / Shapefile / KML。
+ *
+ * <p>属性一律用 10 个短名（契约 §4.7），Shapefile 的字段名还有 10 字符上限，
+ * 所以短名是硬要求而不是风格问题；.cpg 必须写 UTF-8，否则 QGIS 里中文属性是乱码。
+ * KML 只允许 EPSG:4326（KML 规范本来就只有经纬度），传 4526 要在 controller 层就 422。
+ */
+@Service
+public class ExportService {
+
+    /** 导出属性短名（契约 §4.7 的固定 10 个）。 */
+    private static final String[] FIELDS = {
+            "poly_id", "cls_id", "cls_name", "conf", "source",
+            "area_m2", "area_mu", "version", "mod_by", "mod_at"
+    };
+
+    private final ObjectMapper json;
+
+    public ExportService(ObjectMapper json) {
+        this.json = json;
+    }
+
+    public record ExportResult(byte[] body, String filename, String mediaType) {
+    }
+
+    /** RFC 5987：中文文件名必须同时给 filename 与 filename*。 */
+    public static String contentDisposition(String filename) {
+        String encoded = java.net.URLEncoder.encode(filename, StandardCharsets.UTF_8).replace("+", "%20");
+        String ascii = filename.replaceAll("[^\\x20-\\x7E]", "_");
+        return "attachment; filename=\"" + ascii + "\"; filename*=UTF-8''" + encoded;
+    }
+
+    public ExportResult export(String format, String taskName, int version, List<FeatureRow> rows, String crs) {
+        String safeName = taskName == null || taskName.isBlank() ? "export" : taskName;
+        switch (format) {
+            case "geojson" -> {
+                byte[] body = geojson(rows, version).getBytes(StandardCharsets.UTF_8);
+                return new ExportResult(body, safeName + "_v" + version + ".geojson", "application/geo+json");
+            }
+            case "shapefile" -> {
+                byte[] body = shapefileZip(rows, version);
+                return new ExportResult(body, safeName + "_v" + version + ".zip", "application/zip");
+            }
+            case "kml" -> {
+                if (crs != null && !crs.equalsIgnoreCase("EPSG:4326")) {
+                    throw ApiException.validationError("KML 只支持 EPSG:4326", null);
+                }
+                byte[] body = kml(rows, version).getBytes(StandardCharsets.UTF_8);
+                return new ExportResult(body, safeName + "_v" + version + ".kml",
+                        "application/vnd.google-earth.kml+xml");
+            }
+            default -> throw ApiException.validationError("format 只能是 geojson / shapefile / kml", null);
+        }
+    }
+
+    // ---------------- GeoJSON ----------------
+
+    private String geojson(List<FeatureRow> rows, int version) {
+        ObjectNode root = json.createObjectNode();
+        root.put("type", "FeatureCollection");
+        root.put("version", version);
+        ArrayNode features = root.putArray("features");
+        for (FeatureRow row : rows) {
+            ObjectNode f = features.addObject();
+            f.put("type", "Feature");
+            f.put("id", row.featureId().toString());
+            try {
+                f.set("geometry", json.readTree(row.geomJson()));
+            } catch (Exception e) {
+                throw ApiException.internalError();
+            }
+            f.set("properties", props(row, version));
+        }
+        try {
+            return json.writerWithDefaultPrettyPrinter().writeValueAsString(root);
+        } catch (Exception e) {
+            throw ApiException.internalError();
+        }
+    }
+
+    private ObjectNode props(FeatureRow row, int version) {
+        ObjectNode p = json.createObjectNode();
+        p.put("poly_id", row.featureId().toString());
+        p.put("cls_id", row.classId());
+        p.put("cls_name", Classes.cnName(row.classId()));
+        if (row.confidence() == null) {
+            p.putNull("conf");
+        } else {
+            p.put("conf", row.confidence());
+        }
+        p.put("source", row.source());
+        p.put("area_m2", row.areaM2());
+        p.put("area_mu", Math.round(row.areaM2() * Classes.MU_PER_M2 * 10000.0) / 10000.0);
+        p.put("version", version);
+        if (row.modById() == null) {
+            p.putNull("mod_by");
+        } else {
+            p.put("mod_by", row.modByUsername());
+        }
+        p.put("mod_at", row.modifiedAt() == null ? null : row.modifiedAt().toString());
+        return p;
+    }
+
+    // ---------------- Shapefile ----------------
+
+    private byte[] shapefileZip(List<FeatureRow> rows, int version) {
+        Path tmp = null;
+        try {
+            tmp = Files.createTempDirectory("lailcs-shp-");
+            Path shp = tmp.resolve("export.shp");
+            Map<String, Object> params = new HashMap<>();
+            params.put("url", shp.toUri().toURL());
+            params.put("create spatial index", Boolean.FALSE);
+
+            ShapefileDataStore store = (ShapefileDataStore) new ShapefileDataStoreFactory().createNewDataStore(params);
+            store.setCharset(StandardCharsets.UTF_8);
+            store.createSchema(schema());
+
+            List<org.geotools.api.feature.simple.SimpleFeature> list = new ArrayList<>();
+            for (FeatureRow row : rows) {
+                list.add(toSimpleFeature(row, version));
+            }
+            SimpleFeatureCollection collection = new ListFeatureCollection(store.getSchema(), list);
+            try (var writer = store.getFeatureWriterAppend(store.getTypeNames()[0], null)) {
+                try (SimpleFeatureIterator it = collection.features()) {
+                    while (it.hasNext()) {
+                        var src = it.next();
+                        var dst = writer.next();
+                        for (int i = 0; i < schema().getAttributeCount(); i++) {
+                            dst.setAttribute(i, src.getAttribute(i));
+                        }
+                        writer.write();
+                    }
+                }
+            }
+            store.dispose();
+
+            // .cpg 声明 UTF-8：QGIS 靠它正确解码 .dbf 里的中文
+            Files.writeString(tmp.resolve("export.cpg"), "UTF-8", StandardCharsets.UTF_8);
+
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            try (ZipOutputStream zip = new ZipOutputStream(bos)) {
+                for (String ext : new String[]{".shp", ".shx", ".dbf", ".prj", ".cpg"}) {
+                    Path file = tmp.resolve("export" + ext);
+                    if (!Files.exists(file)) {
+                        continue;
+                    }
+                    zip.putNextEntry(new ZipEntry("export" + ext));
+                    Files.copy(file, zip);
+                    zip.closeEntry();
+                }
+            }
+            return bos.toByteArray();
+        } catch (IOException e) {
+            throw new ApiException(500, "INTERNAL_ERROR", "生成 Shapefile 失败：" + e.getMessage(), null);
+        } finally {
+            if (tmp != null) {
+                deleteQuietly(tmp);
+            }
+        }
+    }
+
+    private org.geotools.api.feature.simple.SimpleFeatureType schema() {
+        SimpleFeatureTypeBuilder b = new SimpleFeatureTypeBuilder();
+        b.setName("polygon");
+        b.setCRS(DefaultGeographicCRS.WGS84);
+        b.add("the_geom", Geometry.class);
+        b.add("poly_id", String.class);
+        b.add("cls_id", Integer.class);
+        b.add("cls_name", String.class);
+        b.add("conf", Double.class);
+        b.add("source", String.class);
+        b.add("area_m2", Double.class);
+        b.add("area_mu", Double.class);
+        b.add("version", Integer.class);
+        b.add("mod_by", String.class);
+        b.add("mod_at", String.class);
+        return b.buildFeatureType();
+    }
+
+    private org.geotools.api.feature.simple.SimpleFeature toSimpleFeature(FeatureRow row, int version) {
+        Geometry geom = toJts(row.geomJson());
+        Object[] values = {
+                geom,
+                row.featureId().toString(),
+                row.classId(),
+                Classes.cnName(row.classId()),
+                row.confidence(),
+                row.source(),
+                row.areaM2(),
+                Math.round(row.areaM2() * Classes.MU_PER_M2 * 10000.0) / 10000.0,
+                version,
+                row.modByUsername(),
+                row.modifiedAt() == null ? null : row.modifiedAt().toString()
+        };
+        return new org.geotools.feature.simple.SimpleFeatureBuilder(schema()).buildFeature(null, values);
+    }
+
+    // ---------------- KML ----------------
+
+    private String kml(List<FeatureRow> rows, int version) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+        sb.append("<kml xmlns=\"http://www.opengis.net/kml/2.2\"><Document>\n");
+        sb.append("<name>").append(escape("导出 v" + version)).append("</name>\n");
+        for (FeatureRow row : rows) {
+            String name = Classes.cnName(row.classId()) + " " + String.format("%.1f", row.areaM2()) + "m2";
+            sb.append("<Placemark><name>").append(escape(name)).append("</name>\n");
+            sb.append("<ExtendedData>\n");
+            Map<String, String> ext = new LinkedHashMap<>();
+            ext.put("poly_id", row.featureId().toString());
+            ext.put("cls_id", String.valueOf(row.classId()));
+            ext.put("cls_name", Classes.cnName(row.classId()));
+            ext.put("conf", row.confidence() == null ? "" : String.valueOf(row.confidence()));
+            ext.put("source", row.source());
+            ext.put("area_m2", String.valueOf(row.areaM2()));
+            ext.put("area_mu", String.valueOf(Math.round(row.areaM2() * Classes.MU_PER_M2 * 10000.0) / 10000.0));
+            ext.put("version", String.valueOf(version));
+            ext.put("mod_by", row.modByUsername() == null ? "" : row.modByUsername());
+            ext.put("mod_at", row.modifiedAt() == null ? "" : row.modifiedAt().toString());
+            ext.forEach((k, v) -> sb.append("<Data name=\"").append(k).append("\"><value>")
+                    .append(escape(v)).append("</value></Data>\n"));
+            sb.append("</ExtendedData>\n");
+            sb.append("<Style><PolyStyle><color>")
+                    .append(kmlColor(Classes.color(row.classId())))
+                    .append("</color></PolyStyle></Style>\n");
+            sb.append("<Polygon><outerBoundaryIs><LinearRing><coordinates>");
+            Geometry geom = toJts(row.geomJson());
+            appendCoords(sb, geom);
+            sb.append("</coordinates></LinearRing></outerBoundaryIs></Polygon>\n");
+            sb.append("</Placemark>\n");
+        }
+        sb.append("</Document></kml>\n");
+        return sb.toString();
+    }
+
+    private void appendCoords(StringBuilder sb, Geometry geom) {
+        for (int gi = 0; gi < geom.getNumGeometries(); gi++) {
+            Geometry g = geom.getGeometryN(gi);
+            if (!(g instanceof org.locationtech.jts.geom.Polygon poly)) {
+                continue;
+            }
+            var coords = poly.getExteriorRing().getCoordinates();
+            for (int i = 0; i < coords.length; i++) {
+                if (i > 0) {
+                    sb.append(' ');
+                }
+                sb.append(String.format(java.util.Locale.ROOT, "%.7f,%.7f,0", coords[i].x, coords[i].y));
+            }
+            sb.append(' ');
+        }
+    }
+
+    /** #RRGGBB → KML 的 aabbggrr。 */
+    private static String kmlColor(String hex) {
+        String rgb = hex.replace("#", "");
+        return "80" + rgb.substring(4, 6) + rgb.substring(2, 4) + rgb.substring(0, 2);
+    }
+
+    private static String escape(String text) {
+        return text == null ? "" : text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;");
+    }
+
+    // ---------------- 工具 ----------------
+
+    public Geometry toJts(String geojson) {
+        try {
+            return new org.geotools.geojson.geom.GeometryJSON().read(geojson);
+        } catch (Exception e) {
+            throw ApiException.internalError();
+        }
+    }
+
+    private static void deleteQuietly(Path dir) {
+        try (var walk = Files.walk(dir)) {
+            walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                try {
+                    Files.deleteIfExists(p);
+                } catch (IOException ignored) {
+                    // 尽力而为
+                }
+            });
+        } catch (IOException ignored) {
+            // 尽力而为
+        }
+    }
+
+    public static String mediaTypeOf(String format) {
+        return switch (format) {
+            case "shapefile" -> "application/zip";
+            case "kml" -> "application/vnd.google-earth.kml+xml";
+            default -> "application/geo+json";
+        };
+    }
+}

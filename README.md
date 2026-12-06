@@ -6,9 +6,12 @@
 | 层 | 技术 |
 |---|---|
 | 前端 | React 18 + Vite 5 + TS 5.3 · leaflet 1.9.4 + react-leaflet 4.2.1 + @geoman-io/leaflet-geoman-free · echarts 5.4.3 · zustand |
-| 后端 | FastAPI 0.111 · SQLAlchemy 2.0 · Celery 5.4 · Redis 7.2 · Python 3.10.12 |
-| 数据 | PostgreSQL 15.4 + PostGIS 3.3.4（7 表 + 4 个存储过程） |
-| 推理 | FastAPI 内部服务（mock 先行，mmseg 1.2 + PyTorch 2.1 真模型可后置） |
+| 后端 | **Java 17** · Spring Boot 3.2.5（Web / JDBC / Data Redis / WebSocket）· JJWT 0.12 · GeoTools 30.2 · OpenPDF |
+| 推理 | **Java 17** · Spring Boot 3.2.5 内部服务（mock 先行；`MODEL_VARIANT=mock`） |
+| 数据 | PostgreSQL 15.4 + PostGIS 3.3.4（7 表 + 4 个存储过程）· Redis 7.2 |
+
+> 2026-12-06 技术栈变更：原 Python（FastAPI/Celery）实现整体归档到分支
+> `legacy/python-backend`，契约、数据库与存储过程保持不变。
 
 ---
 
@@ -16,12 +19,12 @@
 
 | 模块 | 状态 |
 |---|---|
-| 数据库 | ✅ 7 表 + 4 函数（`sp_commit_version` / `sp_restore_version` / `sp_recalc_task_stats` / `fn_area_m2`），alembic 可一键建库 |
-| 后端 32 接口 | ✅ 全部实现，契约 §7 十三步闭环端到端跑通 |
-| 后端测试 | ✅ `58 passed`、覆盖率 71%、`smoke.sql` 版本模型断言通过 |
-| 推理（mock） | ✅ 8×8 网格 mock，进度走 Redis，回调落 `/data/results` |
-| 推理（真模型） | ⏳ `tile.py` / `model_wrapper.py` 待实现（课设允许降级） |
+| 数据库 | ✅ 7 表 + 4 函数（`sp_commit_version` / `sp_restore_version` / `sp_recalc_task_stats` / `fn_area_m2`），`db/*.sql` 一键建库 |
+| 后端 32 接口 | ✅ 全部实现（Spring Boot），契约 §7 十三步闭环端到端跑通 |
+| 推理（mock） | ✅ Java mock：8×8 网格、进度走 Redis pub/sub、回调落 `/data/results` |
+| 推理（真模型） | ⏳ mmseg/PyTorch 无法在 JVM 内运行，需 ONNX/TorchScript 或独立 Python 边车（课设允许降级） |
 | 前端 | ⏳ 10 个页面仍是壳，API 层与类型已就绪 |
+| 测试 | 🟡 有 `MakeTifTest`（生成测试 GeoTIFF）与 `scripts/e2e.ps1`（十三步验收），JUnit 覆盖待补 |
 | 训练 | ⏳ LoveDA 配置就绪，权重未训 |
 
 ---
@@ -32,53 +35,58 @@
 git clone https://github.com/TCWJH/Low-Altitude-Aerial-Survey-and-Smart-Editing-System-for-Urban-and-Rural-Land-Cover.git lailcs
 cd lailcs
 
-# 配置一律走环境变量（本仓库不允许提交任何密钥文件）
+# 配置一律走环境变量（仓库不提交任何密钥文件；DB_PASSWORD 必填）
 $env:DB_PASSWORD='changeme'; $env:INTERNAL_TOKEN='dev-internal-token'
 
-# 1) 起库 + 缓存
-docker compose -f docker-compose.yml -f docker-compose.mock.yml up -d db redis
+# 1) 建库建表 + 存储过程
+docker compose up -d db redis
+docker cp db/01-tables.sql lailcs-db-1:/tmp/01.sql
+docker cp db/02-procedures.sql lailcs-db-1:/tmp/02.sql
+docker exec lailcs-db-1 psql -U lailcs -d lailcs -f /tmp/01.sql
+docker exec lailcs-db-1 psql -U lailcs -d lailcs -f /tmp/02.sql
 
-# 2) 建表 + 种子账号（admin/admin123、surveyor1/123456、reviewer1/123456）
-docker run --rm --network lailcs_default -v ${PWD}\backend:/app -w /app `
-  -e DATABASE_URL="postgresql+psycopg2://lailcs:changeme@db:5432/lailcs" -e PYTHONPATH=/app `
-  lailcs-backend:dev alembic upgrade head
+# 2) 构建并启动全部服务（首次构建约 10~15 分钟，Maven 依赖多）
+docker compose up -d --build
+# 前端 http://localhost:3000   后端 http://localhost:8000/api/v1/health
+# 推理 http://localhost:8001/infer/health
 
-# 3) 起全部服务（mock 推理，无需 GPU）
-docker compose -f docker-compose.yml -f docker-compose.mock.yml up -d
-# 前端 http://localhost:3000   后端 http://localhost:8000/api/v1/health   文档 /docs
+# 3) 种子账号（admin/admin123、surveyor1/123456、reviewer1/123456）
+#    后端启动时会自动补，幂等；不想要就设 app.seed-enabled=false
 ```
 
-首次需构建后端镜像：`docker build --target base -t lailcs-backend:dev ./backend`（Dockerfile 已切国内 apt/pip 源）。
+Maven 走阿里云镜像（`backend/Dockerfile` 里的 `MAVEN_MIRROR`，注意主机名是
+`maven.aliyun.com`；`mirrors.aliyun.com/repository/public` 对 Maven 路径返回 404）。
 
-### 跑测试与验收
+### 跑契约 §7 十三步验收
 
 ```powershell
-# 单元测试（期望 58 passed）
-docker run --rm --network lailcs_default -v ${PWD}\backend:/app -w /app `
-  -e DATABASE_URL="postgresql+psycopg2://lailcs:changeme@db:5432/lailcs" `
-  -e REDIS_URL="redis://redis:6379/0" -e PYTHONPATH=/app `
-  lailcs-backend:dev python -m pytest app/tests -q
+# 先造一张测试 GeoTIFF（2048×1536，EPSG:32650）
+cd backend; mvn -q test -Dtest=MakeTifTest; cd ..
 
-# 契约 §7 十三步端到端（期望 E2E OK）
-docker exec lailcs-backend-1 python /app/scripts/e2e_p0.py
-
-# 其它验收脚本：acceptance_b1.py（导出物）/ check_stats.py（统计）/ check_clip.py（裁剪）/ seed_users.py
+# 十三步闭环：登录→建任务→上传→推理→进度→多边形增改删→统计→版本→审核→导出
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\e2e.ps1
+# 期望输出：E2E OK: 契约 §7 十三步闭环全部通过
 ```
+
+> `scripts/e2e.ps1` 是 UTF-8 **BOM** 文件：Windows PowerShell 5.1 读无 BOM 的
+> `.ps1` 会按 GBK 解码，中文注释会把字符串引号吃掉、脚本语法直接崩。
 
 ---
 
 ## 目录
 
 ```
-backend/           FastAPI 后端（app/{routers,services,db,tasks,inference}、alembic、tests、scripts）
+db/                01-tables.sql / 02-procedures.sql / smoke.sql（语言无关，唯一 DDL 源）
+backend/           Spring Boot 后端（com.lailcs.{web,service,repo,dto,domain,security,config,common}）
+inference/         Spring Boot 推理服务（mock；真模型待接 ONNX）
 frontend/          React 前端（src/{pages,components,api,stores,utils}）
-docs/              规格与团队文档
+scripts/e2e.ps1    契约 §7 十三步验收脚本
+docs/
   ├─ 00-api-contract.md    ← 32 接口契约（唯一规格源）
-  ├─ 00-backend-guide.md   ← 后端实现指南
-  ├─ 00-handoff-formats.md ← 前后端交接格式
-  └─ team/                 ← 分工方案、两份任务书、交接包说明
+  ├─ 00-backend-guide.md   ← 后端实现指南（Python 时代的实现细则，Java 侧按契约与 db/ 对齐）
+  └─ team/                 ← 分工方案、任务书、交接包
 training/          LoveDA 训练配置
-docker-compose.yml / docker-compose.mock.yml（无 GPU 的 override）
+docker-compose.yml
 ```
 
 ---
@@ -87,8 +95,12 @@ docker-compose.yml / docker-compose.mock.yml（无 GPU 的 override）
 
 - 分支：`main` 为稳定分支；个人在 `feat/<模块>` 上改，**提 PR 后由对方 review 再合并**，不要直接 push `main`。
 - 字段、错误码、状态码以 `docs/00-api-contract.md` 为准；对不上就是代码错，不是文档错。
-- 分层铁律：路由不写 SQL；面积只走 `fn_area_m2`（椭球面积）；写库只走 `sp_commit_version`；状态迁移只走 `app/task_state.py`。
-- 改了 `services/` 或 `tasks/` 之后**必须重启 worker**（celery 没有 `--reload`）。
+  - 错误体是**扁平** `{"code","message","details"}`（不是 `{"error":{...}}`）。
+  - `Progress.status` 是**推理状态**（`queued/running/succeeded/failed/cancelled/null`），不是任务状态。
+  - 对外的多边形 ID 是 `feature_id`（不是 `polygons.id` 行主键）。
+- 分层铁律：controller 不写 SQL；面积只走 `fn_area_m2`（椭球面积）；写库只走 `sp_commit_version`；状态迁移只走 `TaskState`。
+- 改了 `service/` 或 worker 代码后**必须重启 worker 容器**（没有热重载）：
+  `docker compose restart worker`，或开发期 `docker cp backend/target/lailcs-backend.jar lailcs-worker-1:/app/app.jar && docker restart lailcs-worker-1`。
 
 ---
 
