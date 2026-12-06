@@ -49,6 +49,9 @@ public class ExportService {
             "area_m2", "area_mu", "version", "mod_by", "mod_at"
     };
 
+    /** 契约 §4.7：GeoJSON 超过 100MB 自动打包 zip。 */
+    private static final long GEOJSON_ZIP_THRESHOLD = 100L * 1024 * 1024;
+
     private final ObjectMapper json;
 
     public ExportService(ObjectMapper json) {
@@ -70,6 +73,11 @@ public class ExportService {
         switch (format) {
             case "geojson" -> {
                 byte[] body = geojson(rows, version).getBytes(StandardCharsets.UTF_8);
+                // 契约 §4.7：单个 GeoJSON 超过 100MB 时打成 zip，避免浏览器/Leaflet 直接吃下几百兆
+                if (body.length > GEOJSON_ZIP_THRESHOLD) {
+                    byte[] zipped = zipSingle(safeName + "_v" + version + ".geojson", body);
+                    return new ExportResult(zipped, safeName + "_v" + version + ".zip", "application/zip");
+                }
                 return new ExportResult(body, safeName + "_v" + version + ".geojson", "application/geo+json");
             }
             case "shapefile" -> {
@@ -192,6 +200,20 @@ public class ExportService {
             if (tmp != null) {
                 deleteQuietly(tmp);
             }
+        }
+    }
+
+    /** 把单个文件打进 zip（GeoJSON > 100MB 时用）。 */
+    private static byte[] zipSingle(String entryName, byte[] content) {
+        try (java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+             ZipOutputStream zip = new ZipOutputStream(bos)) {
+            zip.putNextEntry(new ZipEntry(entryName));
+            zip.write(content);
+            zip.closeEntry();
+            zip.finish();
+            return bos.toByteArray();
+        } catch (IOException e) {
+            throw new ApiException(500, "INTERNAL_ERROR", "打包 zip 失败：" + e.getMessage(), null);
         }
     }
 
