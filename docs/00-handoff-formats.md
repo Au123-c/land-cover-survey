@@ -8,7 +8,7 @@
 
 ```json
 // 请求(A 生成 inference_id = inferences 表行 id,传给 B;B 不得自行生成!)
-{ "task_id": "uuid", "image_path": "/app/uploads/xxx.tif", "inference_id": "uuid" }
+{ "task_id": "uuid", "image_path": "/data/uploads/{task_id}/{image_id}.tif", "inference_id": "uuid", "batch_id": null }
 
 // 响应 202(切片数在这里,异步推理逐 patch 进行)
 { "inference_id": "uuid", "patches_total": 42, "status": "running" }
@@ -18,7 +18,7 @@
 { "detail": "模型加载失败: ..." }
 ```
 
-每个 patch 完成后,B 往 Redis channel `infer:{inference_id}` 发布:
+每个 patch 完成后,B 往 Redis key/channel `infer:progress:{inference_id}` 发布:
 
 ```json
 { "type": "progress", "patches_done": 12, "patches_total": 42 }
@@ -28,15 +28,15 @@
 
 ```json
 // A 提供给 B 的内部接口 POST /internal/infer/{inference_id}/done [容器网络内]
-{ "features": [
-    { "class_id": 2, "confidence": 0.93,
+{ "batch_id": null, "features": { "type": "FeatureCollection", "features": [
+    { "type": "Feature", "properties": { "class_id": 2, "confidence": 0.93, "source": "ai" },
       "geometry": { "type": "MultiPolygon", "coordinates": [[[...]]] } }
-]}
+] } }
 ```
 
 ## 2. 矢量化输出 → 存储过程(B 实现 vectorize,D/A 消费,写单测)
 
-`vectorize_service.mask_to_geojson()` 的返回值,直接喂 `sp_commit_version` 的 `p_polygons`:
+`vectorize_service.mask_to_geojson()` 的返回值,直接喂 `sp_commit_version` 的 `p_features`:
 
 ```json
 [{ "class_id": 3, "confidence": null, "source": "ai",
@@ -55,7 +55,7 @@ a) 多边形列表(FeatureCollection,properties 结构见 `app/schemas.py::Polyg
 { "type": "FeatureCollection", "features": [
     { "type": "Feature",
       "geometry": { "type": "MultiPolygon", "coordinates": ... },
-      "properties": { "id": "uuid", "class_id": 2, "confidence": 0.93,
+      "properties": { "feature_id": "uuid", "class_id": 2, "confidence": 0.93,
                       "source": "manual", "modified_by": null, "area_m2": 1050.23 } }
 ]}
 ```
@@ -63,7 +63,7 @@ a) 多边形列表(FeatureCollection,properties 结构见 `app/schemas.py::Polyg
 b) 进度(REST 与 WebSocket 同构,C 一套渲染逻辑两处复用):
 
 ```json
-{ "status": "running", "progress": 0.73, "patches_done": 31, "patches_total": 42 }
+{ "status": "running", "percent": 73.0, "patches_done": 31, "patches_total": 42 }
 ```
 
 c) 统计(StatsRow[],`class_name` 由后端填充,C 不维护类名表):

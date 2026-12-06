@@ -36,7 +36,7 @@ if %errorlevel% neq 0 (
 echo [OK] 数据库就绪
 
 docker compose exec backend alembic upgrade head
-docker compose exec -T db psql -U lailcs -d lailcs -f /docker-entrypoint-initdb.d/02-procedures.sql
+docker compose exec -T db psql -U lailcs -d lailcs -f - < backend\app\db\init\02-procedures.sql
 
 echo.
 echo [OK] 启动成功!

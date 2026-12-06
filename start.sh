@@ -30,7 +30,7 @@ done
 
 # 数据库迁移 + 存储过程(表建好后才能建过程)
 docker compose exec backend alembic upgrade head
-docker compose exec -T db psql -U lailcs -d lailcs -f /docker-entrypoint-initdb.d/02-procedures.sql
+docker compose exec -T db psql -U lailcs -d lailcs -f - < backend/app/db/init/02-procedures.sql
 
 echo ""
 echo "[OK] 启动成功!"

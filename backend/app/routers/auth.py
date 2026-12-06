@@ -1,41 +1,77 @@
-"""【负责人 A】JWT 认证路由——签名已定,只填函数体(标 TODO 处)。
-验收: 登录拿 token -> /auth/me 能取回当前用户(401/403 正确)。
-测试账号: 迁移已 seed 管理员 admin/admin123(0001_initial.py 尾部),用它验证登录链路。
-"""
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.ext.asyncio import AsyncSession
+"""认证（契约 1–4）。"""
+from fastapi import APIRouter, Depends
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
-from app.db.database import get_session
-from app.schemas import LoginIn, RegisterIn, TokenOut, UserOut
+from app.db.models import User
+from app.deps import get_current_user, get_db
+from app.errors import AppError, username_taken, validation_error
+from app.schemas import LoginIn, RefreshIn, RegisterIn, TokenOut, UserOut
+from app.security import (
+    access_expires_in,
+    create_token,
+    decode_token,
+    hash_password,
+    verify_password,
+)
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 
-async def get_current_user(token: str, session: AsyncSession) -> UserOut:
-    """全组共用的登录态依赖:解析 JWT -> 查库 -> UserOut。
-    TODO(A): 实现;失败抛 401。其他路由通过 Depends 引用本函数。"""
-    raise HTTPException(status.HTTP_501_NOT_IMPLEMENTED, "TODO by A")
+def _token_out(user: User) -> TokenOut:
+    return TokenOut(
+        access_token=create_token(user.id, user.role, "access"),
+        refresh_token=create_token(user.id, user.role, "refresh"),
+        token_type="bearer",
+        expires_in=access_expires_in(),
+        user=UserOut.model_validate(user),
+    )
 
 
-def require_role(*roles: str):
-    """角色校验依赖工厂。用法: Depends(require_role('admin'))。
-    TODO(A): 实现;不满足抛 403。"""
-    ...
+@router.post("/login", response_model=TokenOut, summary="登录")
+def login(body: LoginIn, db: Session = Depends(get_db)):
+    user = db.execute(select(User).where(User.username == body.username)).scalar_one_or_none()
+    if user is None or not verify_password(body.password, user.password_hash):
+        # 用户名不存在与密码错误必须给同样的错误，避免用户名枚举
+        raise AppError(401, "AUTH_INVALID_CREDENTIALS", "用户名或密码错误")
+    if not user.is_active:
+        raise AppError(401, "AUTH_INVALID_CREDENTIALS", "账号已停用")
+    return _token_out(user)
 
 
-@router.post("/login", response_model=TokenOut)
-async def login(body: LoginIn, session: AsyncSession = Depends(get_session)) -> TokenOut:
-    """TODO(A): bcrypt 校验 -> 签发 HS256 token(12h)。用户不存在/密码错统一 401。"""
-    raise HTTPException(status.HTTP_501_NOT_IMPLEMENTED, "TODO by A")
+@router.post("/refresh", response_model=TokenOut, summary="刷新令牌")
+def refresh(body: RefreshIn, db: Session = Depends(get_db)):
+    from uuid import UUID
+
+    payload = decode_token(body.refresh_token, expected_type="refresh")
+    user = db.get(User, UUID(str(payload["sub"])))
+    if user is None or not user.is_active:
+        raise AppError(401, "AUTH_TOKEN_INVALID", "令牌无效或已过期")
+    return _token_out(user)
 
 
-@router.post("/register", response_model=UserOut, status_code=201)
-async def register(body: RegisterIn, session: AsyncSession = Depends(get_session),
-                   me: UserOut = Depends(get_current_user)) -> UserOut:
-    """TODO(A): 仅 admin 可调(套 require_role('admin'));同名 409。"""
-    raise HTTPException(status.HTTP_501_NOT_IMPLEMENTED, "TODO by A")
+@router.get("/me", response_model=UserOut, summary="当前用户")
+def me(user: User = Depends(get_current_user)):
+    return UserOut.model_validate(user)
 
 
-@router.get("/me", response_model=UserOut)
-async def me(user: UserOut = Depends(get_current_user)) -> UserOut:
-    return user
+@router.post("/register", response_model=UserOut, status_code=201, summary="注册")
+def register(body: RegisterIn, db: Session = Depends(get_db)):
+    username = body.username.strip()
+    if not username:
+        raise validation_error("用户名不能为空", [{"field": "username", "message": "不能为空"}])
+    user = User(
+        username=username,
+        password_hash=hash_password(body.password),
+        display_name=body.display_name,
+        role="surveyor",          # 注册一律 surveyor，role 不可自选
+        is_active=True,
+    )
+    db.add(user)
+    try:
+        db.flush()
+    except IntegrityError:
+        db.rollback()
+        raise username_taken()
+    return UserOut.model_validate(user)

@@ -3,8 +3,7 @@ fastapi==0.111.0
 uvicorn[standard]==0.29.0
 
 # 数据库
-sqlalchemy[asyncio]==2.0.30
-asyncpg==0.29.0
+sqlalchemy==2.0.30
 geoalchemy2==0.14.7
 alembic==1.13.1
 psycopg2-binary==2.9.9
@@ -23,12 +22,17 @@ numpy==1.26.4
 # 导出(F8,负责人 E):shp/kml 格式转换
 geopandas==1.0.1
 
-# PDF 报告(可降级项,负责人 E 做到报告时再启用)
-# reportlab==4.2.0
+# 影像预览(上传时生成 PNG 缩略图)与 PDF 报告
+Pillow==10.3.0
+reportlab==4.2.0
+matplotlib==3.8.4
 
 # 认证
 python-jose[cryptography]==3.3.0
 passlib[bcrypt]==1.7.4
+# passlib 1.7.4 与 bcrypt>=4.1 不兼容：后端自检时用 >72 字节口令探测，
+# bcrypt 4.1+ 会直接抛 ValueError。锁 4.0.1（仍是 $2b$12 格式，与已存哈希兼容）。
+bcrypt==4.0.1
 
 # 通用
 python-multipart==0.0.9

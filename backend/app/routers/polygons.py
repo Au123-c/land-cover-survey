@@ -1,59 +1,154 @@
-"""【负责人 D】多边形读写 (F4/F5/F6) + 版本——签名已定,只填 TODO。
-红线: 写操作必须走存储过程 sp_commit_version,禁止手拼事务。
-负责人变更(v2 再平衡): 本文件的填空本质是 PostGIS SQL,归 D。
-"""
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.ext.asyncio import AsyncSession
+"""多边形（契约 20–23）。所有写操作带 base_version，走 sp_commit_version。"""
+from uuid import UUID
 
-from app.db.database import get_session
-from app.schemas import PolygonCreate, PolygonPatch, VersionOut
+from fastapi import APIRouter, Depends, Query
+from sqlalchemy import select, text
+from sqlalchemy.orm import Session
+
+from app.db.models import User
+from app.deps import get_current_user, get_db
+from app.errors import not_found
+from app.schemas import (
+    PolygonCollection,
+    PolygonCreate,
+    PolygonDeleteResult,
+    PolygonUpdate,
+    PolygonWriteResult,
+)
+from app.services import polygon_service, task_service
+from app.task_state import ensure_action
 
 router = APIRouter(tags=["polygons"])
 
 
-@router.get("/tasks/{task_id}/polygons")
-async def list_polygons(task_id: str, version: int | None = None,
-                        bbox: str | None = None, classes: str | None = None,
-                        session: AsyncSession = Depends(get_session)) -> dict:
-    """TODO(A): 返回 FeatureCollection(properties 按 schemas.PolygonProps)。
-    - bbox="minLng,minLat,maxLng,maxLat" -> ST_Intersects 视口裁剪(F4 性能关键)
-    - classes="1,2,3" -> class_id IN (...)
-    - version 缺省 = 任务 current_version
-    - 面积列: ST_Area(ST_Transform(geometry,4526)) 直接在 SQL 算"""
-    raise HTTPException(status.HTTP_501_NOT_IMPLEMENTED, "TODO by A")
+def _parse_bbox(raw: str | None) -> list[float] | None:
+    if not raw:
+        return None
+    try:
+        parts = [float(x) for x in raw.split(",")]
+    except ValueError:
+        from app.errors import validation_error
+
+        raise validation_error("bbox 格式应为 minx,miny,maxx,maxy")
+    if len(parts) != 4:
+        from app.errors import validation_error
+
+        raise validation_error("bbox 需要 4 个数字")
+    return parts
 
 
-@router.post("/tasks/{task_id}/polygons", status_code=201)
-async def create_polygon(task_id: str, body: PolygonCreate,
-                         session: AsyncSession = Depends(get_session)) -> dict:
-    """TODO(A): CALL sp_commit_version(task_id,'manual_edit',log,user,[{...body}])
-    返回新版本的该多边形 Feature。权限: reviewer 或任务 owner(见契约矩阵)。"""
-    raise HTTPException(status.HTTP_501_NOT_IMPLEMENTED, "TODO by A")
+def _task_of_polygon(db: Session, polygon_id: UUID) -> UUID:
+    # 对外暴露的 id 是 feature_id（跨版本稳定），不是行主键 polygons.id
+    task_id = db.execute(
+        text(
+            "SELECT task_id FROM polygons "
+            "WHERE feature_id = :id AND valid_to IS NULL LIMIT 1"
+        ),
+        {"id": str(polygon_id)},
+    ).scalar_one_or_none()
+    if task_id is None:
+        raise not_found("多边形")
+    return task_id
 
 
-@router.patch("/polygons/{polygon_id}")
-async def patch_polygon(polygon_id: str, body: PolygonPatch,
-                        session: AsyncSession = Depends(get_session)) -> dict:
-    """TODO(A): 同上走存储过程 -> 自动 version+1,change_log='manual edit'。
-    版本化语义: 改后的多边形作为新版本整体提交,不是 UPDATE 原行。"""
-    raise HTTPException(status.HTTP_501_NOT_IMPLEMENTED, "TODO by A")
+@router.get(
+    "/tasks/{task_id}/polygons", response_model=PolygonCollection, summary="查询多边形"
+)
+def list_polygons(
+    task_id: UUID,
+    version: int | None = Query(None),
+    bbox: str | None = Query(None, description="minx,miny,maxx,maxy"),
+    class_ids: str | None = Query(None, description="逗号分隔，如 2,4"),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    task = task_service.get_task_for_view(db, task_id, user)
+    ensure_action(task, "read_result")
+    target = int(version if version is not None else task.current_version)
+    classes = [int(c) for c in class_ids.split(",")] if class_ids else None
+    features = polygon_service.list_features(
+        db, task.id, target, bbox=_parse_bbox(bbox), class_ids=classes
+    )
+    return PolygonCollection(
+        type="FeatureCollection", task_id=task.id, version=target, features=features
+    )
 
 
-@router.delete("/polygons/{polygon_id}", status_code=204)
-async def delete_polygon(polygon_id: str,
-                         session: AsyncSession = Depends(get_session)) -> None:
-    """TODO(A): 软删 is_deleted=true(统计接口已过滤 is_deleted)。"""
-    raise HTTPException(status.HTTP_501_NOT_IMPLEMENTED, "TODO by A")
+@router.post(
+    "/tasks/{task_id}/polygons",
+    response_model=PolygonWriteResult,
+    status_code=201,
+    summary="新增多边形",
+)
+def create_polygon(
+    task_id: UUID,
+    body: PolygonCreate,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    task = task_service.get_task_for_edit(db, task_id, user, lock=True)
+    ensure_action(task, "edit_polygon")
+    version, feature_id, affected = polygon_service.create_polygon(
+        db,
+        task,
+        user,
+        base_version=body.base_version,
+        class_id=body.class_id,
+        geometry=body.geometry,
+        reason=body.reason,
+    )
+    db.commit()
+    feature = polygon_service.get_feature(db, task.id, version, feature_id)
+    return PolygonWriteResult(version=version, feature=feature, affected_ids=affected)
 
 
-# ---------- 版本 ----------
-@router.get("/tasks/{task_id}/versions", response_model=list[VersionOut])
-async def list_versions(task_id: str, session: AsyncSession = Depends(get_session)) -> list[VersionOut]:
-    raise HTTPException(status.HTTP_501_NOT_IMPLEMENTED, "TODO by A")
+@router.patch(
+    "/polygons/{polygon_id}", response_model=PolygonWriteResult, summary="修改多边形"
+)
+def update_polygon(
+    polygon_id: UUID,
+    body: PolygonUpdate,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    task_id = _task_of_polygon(db, polygon_id)
+    task = task_service.get_task_for_edit(db, task_id, user, lock=True)
+    ensure_action(task, "edit_polygon")
+    version, _, affected = polygon_service.update_polygon(
+        db,
+        task,
+        user,
+        polygon_id=polygon_id,
+        base_version=body.base_version,
+        class_id=body.class_id,
+        geometry=body.geometry,
+        reason=body.reason,
+    )
+    db.commit()
+    feature = polygon_service.get_feature(db, task.id, version, polygon_id)
+    return PolygonWriteResult(version=version, feature=feature, affected_ids=affected)
 
 
-@router.get("/tasks/{task_id}/versions/{v}/polygons")
-async def get_version_polygons(task_id: str, v: int,
-                               session: AsyncSession = Depends(get_session)) -> dict:
-    """TODO(A): 指定版本的 FeatureCollection(回滚/对比页用,复用 list_polygons 查询构造)。"""
-    raise HTTPException(status.HTTP_501_NOT_IMPLEMENTED, "TODO by A")
+@router.delete(
+    "/polygons/{polygon_id}", response_model=PolygonDeleteResult, summary="删除多边形"
+)
+def delete_polygon(
+    polygon_id: UUID,
+    base_version: int = Query(..., ge=0),
+    reason: str | None = Query(None, max_length=200),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    task_id = _task_of_polygon(db, polygon_id)
+    task = task_service.get_task_for_edit(db, task_id, user, lock=True)
+    ensure_action(task, "edit_polygon")
+    version, deleted_id = polygon_service.delete_polygon(
+        db,
+        task,
+        user,
+        polygon_id=polygon_id,
+        base_version=base_version,
+        reason=reason,
+    )
+    db.commit()
+    return PolygonDeleteResult(version=version, deleted_id=deleted_id)

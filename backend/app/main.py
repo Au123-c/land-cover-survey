@@ -1,63 +1,119 @@
-"""LAI-LCS 业务后端入口。
+"""FastAPI 入口。
 
-路由骨架已全部挂载——`uvicorn app.main:app` 启动后 http://localhost:8000/docs
-能看到全部 24 个接口(未实现的返回 501 TODO)。各负责人只填自己文件的函数体。
+要点：
+- 统一错误体 {code, message, details}（errors.register_handlers）
+- WebSocket 进度：每秒查一次库，变了就推（不转发 Redis，见 guide §4.5）
 """
-from contextlib import asynccontextmanager
+import logging
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from sqlalchemy import select
 
-from app.config import CORS_ORIGINS
-from app.routers import auth, exports, images, internal, polygons, stats, tasks
+from app.config import settings
+from app.db.database import SessionLocal
+from app.db.models import Task
+from app.errors import register_handlers
+from app.routers import (
+    auth,
+    exports,
+    images,
+    inference,
+    internal,
+    polygons,
+    stats,
+    tasks,
+    users,
+    versions,
+)
+from app.security import decode_token
+from app.services import inference_service
 
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    # TODO(D): 启动时检查 DB 连接 + postgis 扩展; Alembic 由 start.sh 执行
-    yield
-
-
-app = FastAPI(title="LAI-LCS API", version="0.1.0", lifespan=lifespan)
+app = FastAPI(
+    title="LAI-LCS 低空航拍城乡地表覆盖智能调查与编辑系统",
+    version="1.0.0",
+    description="课设 v1.0 后端，接口契约见 docs/00-api-contract.md",
+)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=CORS_ORIGINS.split(","),
+    allow_origins=settings.CORS_ORIGINS or ["*"],
+    allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
-    allow_credentials=True,
 )
 
+register_handlers(app)
 
-@app.get("/api/v1/health")
-async def health():
-    return {"status": "ok", "service": "lailcs-backend"}
+for module in (
+    auth,
+    tasks,
+    images,
+    inference,
+    polygons,
+    versions,
+    stats,
+    exports,
+    internal,
+    users,
+):
+    app.include_router(module.router, prefix=settings.API_PREFIX)
 
 
-@app.websocket("/ws/tasks/{task_id}/progress")
-async def ws_progress(websocket: WebSocket, task_id: str):
-    """推理进度推送(契约 docs/00-api-contract.md §4)。
+@app.on_event("startup")
+def on_startup() -> None:
+    settings.ensure_dirs()
 
-    TODO(A): 从 inferences 表/Redis channel 读取进度,每秒推送;
-    payload 与 GET /tasks/{id}/progress 完全同构,断线由前端轮询兜底。
-    """
+
+@app.get(f"{settings.API_PREFIX}/health", tags=["system"], summary="健康检查")
+def health():
+    return {"status": "ok", "service": "backend", "version": app.version}
+
+
+@app.websocket(f"{settings.API_PREFIX}/ws/tasks/{{task_id}}/progress")
+async def ws_progress(websocket: WebSocket, task_id: str, token: str | None = None):
     await websocket.accept()
+    db = SessionLocal()
     try:
+        # 先认证：浏览器 WebSocket 不能带自定义头，token 走 query
+        if not token:
+            await websocket.close(code=4401, reason="缺少 token")
+            return
+        try:
+            payload = decode_token(token, expected_type="access")
+        except Exception:
+            await websocket.close(code=4401, reason="token 无效")
+            return
+
+        from uuid import UUID
+
+        from app.db.models import User
+
+        user = db.get(User, UUID(str(payload["sub"])))
+        task = db.execute(select(Task).where(Task.id == UUID(task_id))).scalar_one_or_none()
+        if task is None or user is None:
+            await websocket.close(code=4404, reason="任务不存在")
+            return
+        if user.role == "surveyor" and task.owner_id != user.id:
+            await websocket.close(code=4404, reason="任务不存在")
+            return
+
+        import asyncio
+
+        last = None
         while True:
-            await websocket.receive_text()   # 占位:实为服务端单推,收到心跳才发
-            await websocket.send_json({
-                "status": "pending", "progress": 0.0,
-                "patches_done": 0, "patches_total": 0,
-            })
+            progress = inference_service.get_progress(db, task)
+            current = progress.model_dump(mode="json")
+            if current != last:
+                await websocket.send_json(current)
+                last = current
+            if progress.status in ("succeeded", "failed", "cancelled"):
+                break
+            await asyncio.sleep(1)
+        await websocket.close()
     except WebSocketDisconnect:
         pass
-
-
-API = "/api/v1"
-app.include_router(auth.router, prefix=API)
-app.include_router(tasks.router, prefix=API)
-app.include_router(images.router, prefix=API)
-app.include_router(polygons.router, prefix=API)
-app.include_router(stats.router, prefix=API)
-app.include_router(exports.router, prefix=API)
-app.include_router(internal.router, prefix="/internal")   # 容器网络内,不走 /api/v1,见 00-handoff-formats.md §1
+    finally:
+        db.close()

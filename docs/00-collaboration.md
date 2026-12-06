@@ -1,6 +1,11 @@
 # 协作规则(分工前的最后准备)
 
 > 目的:5 个人并行不互相踩。规则只有 6 条,都不难,但要真的遵守。
+>
+> **v1.0 基线(2026-12-06,全组已确认)**:`docs/00-api-contract.md` 与 `00-backend-guide.md`
+> 是唯一契约源。共 32 个接口、7 张表；进度用 `percent 0..100`；空间版本用
+> `feature_id + valid_from/valid_to`；推理进度键为 `infer:progress:{id}`；回调为
+> FeatureCollection；数据库访问统一同步 psycopg2。不得再按旧版 24 接口/6 表口径实现。
 
 ## 1. 文件归属:谁的地盘谁做主
 

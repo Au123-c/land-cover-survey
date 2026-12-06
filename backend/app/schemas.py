@@ -1,157 +1,348 @@
-"""全组唯一类型源(Pydantic v2)。
+"""对外数据契约（契约 §3）。前端 `frontend/src/api/types.ts` 必须与这里逐字对应。
 
-填空规则:所有路由/服务的入参和返回值,只能 import 本文件的模型,禁止自己再定义。
-字段与 docs/00-api-contract.md 一一对应;改字段 = 改契约 = 组长批准。
+字段名全部 snake_case；可空字段一律用 `| None`，不要用空字符串代替 null。
 """
 from datetime import date, datetime
-from typing import Literal, Optional
+from typing import Annotated, Generic, Literal, TypeVar
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-Role = Literal["surveyor", "reviewer", "admin"]
+T = TypeVar("T")
+
+BBox = Annotated[list[float], Field(min_length=4, max_length=4)]   # [minx,miny,maxx,maxy]
+
+
+def _to_bbox(value):
+    """把 ORM 里的 PostGIS 几何（WKBElement / WKT / EWKT）统一转成 [minx,miny,maxx,maxy]。"""
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    if isinstance(value, dict):                     # 已经是 {"min_lon": ...} 之类
+        return [
+            value.get("min_lon", value.get("minx")),
+            value.get("min_lat", value.get("miny")),
+            value.get("max_lon", value.get("maxx")),
+            value.get("max_lat", value.get("maxy")),
+        ]
+    from shapely import wkb, wkt
+
+    raw = value
+    if isinstance(raw, memoryview):
+        raw = raw.tobytes()
+    if isinstance(raw, (bytes, bytearray)):
+        geom = wkb.loads(bytes(raw))
+    else:
+        text = str(raw).strip()
+        if text.upper().startswith("SRID="):        # EWKT：SRID=4326;POLYGON((...))
+            text = text.split(";", 1)[1]
+        if text and len(text) >= 18 and len(text) % 2 == 0 and all(
+            c in "0123456789abcdefABCDEF" for c in text
+        ):
+            # psycopg2 对 geometry 列默认返回十六进制 EWKB 文本
+            geom = wkb.loads(bytes.fromhex(text))
+        else:
+            geom = wkt.loads(text)
+    minx, miny, maxx, maxy = geom.bounds
+    return [minx, miny, maxx, maxy]
+
 TaskStatus = Literal["pending", "uploading", "inferring", "reviewing", "done", "failed"]
+InferenceStatus = Literal["queued", "running", "succeeded", "failed", "cancelled"]
+ChangeType = Literal[
+    "ai_infer", "create", "update", "delete", "restore", "submit", "approve", "reject"
+]
+Role = Literal["surveyor", "reviewer", "admin"]
 
 
-# ---------- 认证 ----------
+class ORMBase(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+
+# ---------------------------------------------------------------- 通用
+class Page(BaseModel, Generic[T]):
+    items: list[T]
+    total: int
+    page: int
+    page_size: int
+
+
+class UserBrief(BaseModel):
+    id: UUID
+    username: str
+
+
+# ---------------------------------------------------------------- 用户
+class RegisterIn(BaseModel):
+    username: str = Field(min_length=3, max_length=32, pattern=r"^[A-Za-z0-9_]+$")
+    password: str = Field(min_length=6, max_length=64)
+    display_name: str | None = Field(default=None, max_length=50)
+
+
 class LoginIn(BaseModel):
     username: str
     password: str
 
 
-class UserOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
+class UserOut(ORMBase):
     id: UUID
     username: str
     role: Role
+    display_name: str | None = None
+    is_active: bool
+    created_at: datetime
 
 
 class TokenOut(BaseModel):
     access_token: str
-    token_type: Literal["bearer"] = "bearer"
+    refresh_token: str
+    token_type: str = "bearer"
+    expires_in: int
     user: UserOut
 
 
-class RegisterIn(BaseModel):
-    username: str = Field(max_length=50)
-    password: str = Field(min_length=8)
-    role: Role = "surveyor"
+class RefreshIn(BaseModel):
+    refresh_token: str
 
 
-# ---------- 任务 ----------
-class TaskCreate(BaseModel):
-    name: str = Field(max_length=50)
-    description: Optional[str] = None
-    deadline: Optional[date] = None
+class UserPatch(BaseModel):
+    role: Role | None = None
+    is_active: bool | None = None
 
 
-class TaskPatch(BaseModel):
-    name: Optional[str] = None
-    description: Optional[str] = None
-    deadline: Optional[date] = None
+# ---------------------------------------------------------------- 任务
+class ReviewRecordOut(BaseModel):
+    action: Literal["submit", "approve", "reject"]
+    comment: str | None = None
+    by: UserBrief
+    at: datetime
 
 
 class TaskOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
     id: UUID
     name: str
-    description: Optional[str]
-    owner_id: UUID
+    description: str | None = None
+    assignee: str | None = None
+    deadline: date | None = None
     status: TaskStatus
-    deadline: Optional[date]
+    owner: UserBrief
     current_version: int
+    image_count: int
+    bbox: BBox | None = None
+    last_review: ReviewRecordOut | None = None
     created_at: datetime
     updated_at: datetime
 
-
-class PageOut(BaseModel):
-    """所有列表接口统一分页包。"""
-    items: list
-    total: int
-    page: int
-    size: int
+    _bbox_in = field_validator("bbox", mode="before")(_to_bbox)
 
 
-# ---------- 影像 ----------
+class TaskCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=50)
+    description: str | None = Field(default=None, max_length=500)
+    assignee: str | None = Field(default=None, max_length=50)
+    deadline: date | None = None
+
+
+class TaskPatch(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=50)
+    description: str | None = Field(default=None, max_length=500)
+    assignee: str | None = Field(default=None, max_length=50)
+    deadline: date | None = None
+
+
+class SubmitIn(BaseModel):
+    comment: str | None = Field(default=None, max_length=1000)
+
+
+class ReviewIn(BaseModel):
+    action: Literal["approve", "reject"]
+    comment: str | None = Field(default=None, max_length=1000)
+
+
+# ---------------------------------------------------------------- 影像
 class ImageOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
     id: UUID
     task_id: UUID
     filename: str
+    size_bytes: int
     width: int
     height: int
-    file_size: Optional[int]
-    crs: Optional[str]
+    crs: str
+    resolution_m: float | None = None
+    bbox: BBox | None = None
     patches_count: int
-    uploaded_at: datetime
+    captured_at: datetime | None = None
+    preview_url: str | None = None
+    created_at: datetime
+
+    _bbox_in = field_validator("bbox", mode="before")(_to_bbox)
 
 
-# ---------- 推理 ----------
-class InferStart(BaseModel):
-    """空 body 占位,保留扩展位。"""
+class UploadFailure(BaseModel):
+    filename: str
+    code: str
+    message: str
 
-class InferAccepted(BaseModel):
+
+class UploadResult(BaseModel):
+    uploaded: list[ImageOut]
+    failed: list[UploadFailure]
+
+
+class ImageList(BaseModel):
+    items: list[ImageOut]
+
+
+# ---------------------------------------------------------------- 推理进度
+class ProgressImage(BaseModel):
+    image_id: UUID
     inference_id: UUID
-    status: Literal["pending"] = "pending"
-
-
-class FeatureItem(BaseModel):
-    """矢量化输出单条(B 产出,格式见 docs/00-handoff-formats.md §1/§2)。
-    class_id 已是 SQL 编码 1..7(+1 偏移在 vectorize_service 完成)。"""
-    class_id: int = Field(ge=1, le=7)
-    confidence: Optional[float] = None
-    source: Literal["ai", "manual"] = "ai"
-    geometry: dict  # GeoJSON MultiPolygon,坐标已 EPSG:4326
-
-
-class InferDonePayload(BaseModel):
-    """B→A 内部回调 POST /internal/infer/{id}/done 的 body。"""
-    features: list[FeatureItem]
+    status: InferenceStatus
+    patches_total: int
+    patches_done: int
 
 
 class ProgressOut(BaseModel):
-    status: Literal["pending", "running", "succeeded", "failed", "cancelled"]
-    progress: float = Field(ge=0, le=1)
-    patches_done: int
+    task_id: UUID
+    status: InferenceStatus | None = None  # 契约 §3：推理状态，从未推理过 → null
+    percent: int = 0                        # 0..100，floor(done/total*100)
+    patches_total: int = 0
+    patches_done: int = 0
+    current_image_id: UUID | None = None
+    current_patch: int | None = None
+    eta_seconds: int | None = None
+    error: str | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    images: list[ProgressImage] = []
+
+
+class InferStart(BaseModel):
+    model: str | None = None
+    tta: bool = False
+    image_ids: list[UUID] | None = None
+
+
+class InferAccepted(BaseModel):
+    task_id: UUID
+    inference_ids: list[UUID]
     patches_total: int
 
 
-# ---------- 多边形 ----------
-class PolygonCreate(BaseModel):
-    # 人工可创建类别仅 1..7:0=忽略不写库,8=vehicle 课设不产出(前端弹窗已灰禁)
-    class_id: int = Field(ge=1, le=7)
-    geometry: dict  # GeoJSON Polygon 或 MultiPolygon,入库统一转 MultiPolygon(EPSG:4326)
-
-
-class PolygonPatch(BaseModel):
-    class_id: Optional[int] = Field(default=None, ge=1, le=7)
-    geometry: Optional[dict] = None
-
-
+# ---------------------------------------------------------------- 多边形
 class PolygonProps(BaseModel):
-    """GeoJSON feature.properties 的固定结构(C 渲染属性卡按此取值)。"""
-    id: UUID
+    id: UUID                    # = feature_id，跨版本稳定
     class_id: int
-    confidence: Optional[float]
+    confidence: float | None = None
     source: Literal["ai", "manual"]
-    modified_by: Optional[UUID]
-    area_m2: Optional[float] = None
+    area_m2: float
+    area_mu: float
+    version: int                # 查询的那个版本号
+    updated_in_version: int     # 这一行数据最后一次被写入的版本
+    modified_by: UserBrief | None = None
+    modified_at: datetime
+    reason: str | None = None
 
 
-# ---------- 版本 ----------
-class VersionOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
+class PolygonFeature(BaseModel):
+    type: Literal["Feature"] = "Feature"
+    id: UUID
+    geometry: dict
+    properties: PolygonProps
+
+
+class PolygonCollection(BaseModel):
+    type: Literal["FeatureCollection"] = "FeatureCollection"
+    task_id: UUID
     version: int
-    change_type: Optional[str]
-    changed_by: Optional[UUID]
-    change_log: Optional[str]
+    features: list[PolygonFeature]
+
+
+class PolygonCreate(BaseModel):
+    base_version: int
+    class_id: int = Field(ge=1, le=7)
+    geometry: dict
+    reason: str | None = Field(default=None, max_length=200)
+
+
+class PolygonUpdate(BaseModel):
+    base_version: int
+    class_id: int | None = Field(default=None, ge=1, le=7)
+    geometry: dict | None = None
+    reason: str | None = Field(default=None, max_length=200)
+
+
+class PolygonWriteResult(BaseModel):
+    version: int
+    feature: PolygonFeature
+    affected_ids: list[UUID] = []
+
+
+class PolygonDeleteResult(BaseModel):
+    version: int
+    deleted_id: UUID
+
+
+class VersionOut(BaseModel):
+    version: int
+    change_type: ChangeType
+    change_log: str | None = None
+    changed_by: UserBrief | None = None
+    changed_at: datetime
+    polygon_count: int
+    affected_ids: list[UUID] = []
+
+
+class VersionList(BaseModel):
+    items: list[VersionOut]
+
+
+class RestoreIn(BaseModel):
+    base_version: int
+    reason: str = Field(min_length=1, max_length=200)
+
+
+class RestoreOut(BaseModel):
+    version: int
+
+
+# ---------------------------------------------------------------- 统计
+class StatsItem(BaseModel):
+    class_id: int
+    area_m2: float
+    area_mu: float
+    polygon_count: int
+    ratio: float                # 占任务总面积的比例 0..1
+
+
+class StatsOut(BaseModel):
+    task_id: UUID
+    version: int
+    scope: Literal["task", "bbox", "ids"]
+    total_area_m2: float
+    total_area_mu: float
+    items: list[StatsItem]      # 固定 7 项，缺的补 0
+
+
+# ---------------------------------------------------------------- 报告
+class ReportRequest(BaseModel):
+    version: int | None = None
+    map_snapshot: str | None = None      # base64 PNG，选填
+
+
+class ReportOut(BaseModel):
+    id: UUID
+    task_id: UUID
+    version: int
+    status: Literal["pending", "ready", "failed"]
+    download_url: str | None = None
+    error: str | None = None
     created_at: datetime
 
 
-# ---------- 统计 ----------
-class StatsRow(BaseModel):
-    class_id: int
-    class_name: str
-    polygon_count: int
-    area_m2: float
-    area_mu: float
+# ---------------------------------------------------------------- 内部接口
+class InferCallback(BaseModel):
+    status: Literal["succeeded", "failed"]
+    error: str | None = None
+    elapsed_ms: int | None = None
+    features: dict | None = None

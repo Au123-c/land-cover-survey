@@ -1,14 +1,13 @@
-"""ORM 六张表模型(负责人 D 校对)。
-
-与 schema/01-tables.sql、alembic 0001 一一对应——表结构已冻结,
-本文件是"填空完成态":D 只需 review + 接入 database.py 的 session,不用重写。
-"""
-from datetime import datetime
-from uuid import uuid4
+"""LAI-LCS v1.0 ORM：7 张表，空间版本使用 feature_id + 有效区间（对齐 01-tables.sql）。"""
+from datetime import date, datetime
+from uuid import UUID
 
 from geoalchemy2 import Geometry
-from sqlalchemy import BigInteger, Boolean, CheckConstraint, Date, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint, func
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy import (
+    ARRAY, BigInteger, Boolean, CheckConstraint, Date, DateTime, Float, ForeignKey,
+    Integer, SmallInteger, String, Text, UniqueConstraint, func,
+)
+from sqlalchemy.dialects.postgresql import UUID as PGUUID
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -16,83 +15,135 @@ class Base(DeclarativeBase):
     pass
 
 
+def _uuid_pk() -> Mapped[UUID]:
+    return mapped_column(PGUUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid())
+
+
 class User(Base):
     __tablename__ = "users"
-    id: Mapped[UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid())
-    username: Mapped[str] = mapped_column(String(50), unique=True, nullable=False)
-    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
-    role: Mapped[str] = mapped_column(String(20), nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    __table_args__ = (
+        CheckConstraint("role IN ('surveyor','reviewer','admin')", name="users_role_check"),
+    )
+    id: Mapped[UUID] = _uuid_pk()
+    username: Mapped[str] = mapped_column(String(32), unique=True, nullable=False)
+    password_hash: Mapped[str] = mapped_column(String(100), nullable=False)
+    display_name: Mapped[str | None] = mapped_column(String(50))
+    role: Mapped[str] = mapped_column(String(16), server_default="surveyor", nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, server_default="true", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
 class Task(Base):
     __tablename__ = "tasks"
     __table_args__ = (
-        CheckConstraint("status IN ('pending','uploading','inferring','reviewing','done','failed')", name="check_tasks_status"),
+        CheckConstraint(
+            "status IN ('pending','uploading','inferring','reviewing','done','failed')",
+            name="tasks_status_check",
+        ),
     )
-    id: Mapped[UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid())
-    name: Mapped[str] = mapped_column(String(50), nullable=False)
-    description: Mapped[str | None] = mapped_column(Text)
+    id: Mapped[UUID] = _uuid_pk()
+    name: Mapped[str] = mapped_column(String(50), unique=True, nullable=False)
+    description: Mapped[str | None] = mapped_column(String(500))
+    assignee: Mapped[str | None] = mapped_column(String(50))
+    deadline: Mapped[date | None] = mapped_column(Date)
+    status: Mapped[str] = mapped_column(String(16), server_default="pending", nullable=False)
     owner_id: Mapped[UUID] = mapped_column(ForeignKey("users.id"), nullable=False)
-    status: Mapped[str] = mapped_column(String(20), server_default="pending", nullable=False)
-    deadline: Mapped[datetime | None] = mapped_column(Date)
+    current_version: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
     bbox: Mapped[Geometry | None] = mapped_column(Geometry(geometry_type="POLYGON", srid=4326))
-    current_version: Mapped[int] = mapped_column(Integer, server_default="1", nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
 class Image(Base):
     __tablename__ = "images"
-    id: Mapped[UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid())
+    id: Mapped[UUID] = _uuid_pk()
     task_id: Mapped[UUID] = mapped_column(ForeignKey("tasks.id", ondelete="CASCADE"), nullable=False)
     filename: Mapped[str] = mapped_column(String(255), nullable=False)
     file_path: Mapped[str] = mapped_column(Text, nullable=False)
+    preview_path: Mapped[str | None] = mapped_column(Text)
+    size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
     width: Mapped[int] = mapped_column(Integer, nullable=False)
     height: Mapped[int] = mapped_column(Integer, nullable=False)
-    file_size: Mapped[int | None] = mapped_column(BigInteger)  # 与迁移/DDL 一致用 BIGINT(200MB 级文件)
-    crs: Mapped[str | None] = mapped_column(String(20))
-    bbox: Mapped[Geometry | None] = mapped_column(Geometry(geometry_type="POLYGON", srid=4326))
-    patches_count: Mapped[int] = mapped_column(Integer, server_default="0")
-    uploaded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    crs: Mapped[str] = mapped_column(String(64), nullable=False)
+    resolution_m: Mapped[float | None] = mapped_column(Float)
+    bbox: Mapped[Geometry] = mapped_column(Geometry(geometry_type="POLYGON", srid=4326), nullable=False)
+    patches_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    captured_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
 class Inference(Base):
     __tablename__ = "inferences"
-    id: Mapped[UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid())
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('queued','running','succeeded','failed','cancelled')",
+            name="inferences_status_check",
+        ),
+    )
+    id: Mapped[UUID] = _uuid_pk()
+    task_id: Mapped[UUID] = mapped_column(ForeignKey("tasks.id", ondelete="CASCADE"), nullable=False)
     image_id: Mapped[UUID] = mapped_column(ForeignKey("images.id", ondelete="CASCADE"), nullable=False)
-    status: Mapped[str] = mapped_column(String(20), server_default="pending")
-    progress: Mapped[float] = mapped_column(Float, server_default="0")
+    batch_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), server_default="queued", nullable=False)
+    model: Mapped[str | None] = mapped_column(String(64))
+    tta: Mapped[bool] = mapped_column(Boolean, server_default="false", nullable=False)
+    patches_total: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
+    patches_done: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
+    current_patch: Mapped[int | None] = mapped_column(Integer)
+    result_path: Mapped[str | None] = mapped_column(Text)
+    error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
-    error_message: Mapped[str | None] = mapped_column(Text)
+
+    # 契约里 inferences 没有 percent 列：进度百分比由 patches_done/patches_total 现算
 
 
 class Polygon(Base):
     __tablename__ = "polygons"
     __table_args__ = (
-        CheckConstraint("class_id BETWEEN 0 AND 8", name="check_polygons_class_id"),
-        CheckConstraint("source IN ('ai','manual')", name="check_polygons_source"),
+        CheckConstraint("class_id BETWEEN 0 AND 8", name="polygons_class_id_check"),
+        CheckConstraint("confidence IS NULL OR confidence BETWEEN 0 AND 1", name="polygons_confidence_check"),
+        CheckConstraint("source IN ('ai','manual')", name="polygons_source_check"),
+        CheckConstraint("valid_to IS NULL OR valid_to >= valid_from", name="polygons_valid_range_check"),
     )
-    id: Mapped[UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, server_default=func.gen_random_uuid())
+    id: Mapped[UUID] = _uuid_pk()
+    feature_id: Mapped[UUID] = mapped_column(PGUUID(as_uuid=True), nullable=False)  # 对外暴露的稳定 id
     task_id: Mapped[UUID] = mapped_column(ForeignKey("tasks.id", ondelete="CASCADE"), nullable=False)
-    version: Mapped[int] = mapped_column(Integer, server_default="1", nullable=False)
-    class_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    class_id: Mapped[int] = mapped_column(SmallInteger, nullable=False)
     confidence: Mapped[float | None] = mapped_column(Float)
+    source: Mapped[str] = mapped_column(String(8), nullable=False)
     geometry: Mapped[Geometry] = mapped_column(Geometry(geometry_type="MULTIPOLYGON", srid=4326), nullable=False)
-    source: Mapped[str] = mapped_column(String(20), server_default="ai", nullable=False)
+    valid_from: Mapped[int] = mapped_column(Integer, nullable=False)
+    valid_to: Mapped[int | None] = mapped_column(Integer)
+    reason: Mapped[str | None] = mapped_column(String(200))
     modified_by: Mapped[UUID | None] = mapped_column(ForeignKey("users.id"))
-    modified_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
-    is_deleted: Mapped[bool] = mapped_column(Boolean, server_default="false")
+    modified_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
 class Version(Base):
     __tablename__ = "versions"
-    __table_args__ = (UniqueConstraint("task_id", "version", name="uq_versions_task_version"),)
+    __table_args__ = (UniqueConstraint("task_id", "version", name="versions_task_id_version_key"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     task_id: Mapped[UUID] = mapped_column(ForeignKey("tasks.id", ondelete="CASCADE"), nullable=False)
     version: Mapped[int] = mapped_column(Integer, nullable=False)
-    change_type: Mapped[str | None] = mapped_column(String(20))
-    changed_by: Mapped[UUID | None] = mapped_column(ForeignKey("users.id"))
+    change_type: Mapped[str] = mapped_column(String(16), nullable=False)
     change_log: Mapped[str | None] = mapped_column(Text)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    changed_by: Mapped[UUID | None] = mapped_column(ForeignKey("users.id"))
+    changed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    polygon_count: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
+    affected_ids: Mapped[list[UUID]] = mapped_column(ARRAY(PGUUID(as_uuid=True)), server_default="{}", nullable=False)
+
+
+class Review(Base):
+    __tablename__ = "reviews"
+    __table_args__ = (
+        CheckConstraint("action IN ('submit','approve','reject')", name="reviews_action_check"),
+    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    task_id: Mapped[UUID] = mapped_column(ForeignKey("tasks.id", ondelete="CASCADE"), nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    action: Mapped[str] = mapped_column(String(8), nullable=False)
+    comment: Mapped[str | None] = mapped_column(Text)
+    reviewer_id: Mapped[UUID] = mapped_column(ForeignKey("users.id"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)

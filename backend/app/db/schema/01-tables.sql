@@ -1,89 +1,136 @@
--- LAI-LCS 6 张表 DDL(负责人 D,来源:代码实现.md §5)
--- 用途:alembic 管理的基线;也供 02 之后手工核对
+-- LAI-LCS v1.0 表结构（对齐 docs/00-backend-guide.md §3.1）
+-- 与课设说明 §5 的 6 张表相比的改动：
+--   1) inferences 增加 task_id / batch_id / model / tta / current_patch / result_path
+--   2) polygons 采用"有效区间"版本化模型：id 为行主键，feature_id 为跨版本稳定 ID
+--   3) 新增 reviews 表（提交/通过/驳回不改变数据版本号，不能写进 versions）
+--   4) 面积计算收敛到 fn_area_m2()
+CREATE EXTENSION IF NOT EXISTS postgis;
+CREATE EXTENSION IF NOT EXISTS pgcrypto;   -- gen_random_uuid()
 
--- === 6.1 用户表 ===
 CREATE TABLE users (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    username VARCHAR(50) UNIQUE NOT NULL,
-    password_hash VARCHAR(255) NOT NULL,
-    role VARCHAR(20) NOT NULL CHECK (role IN ('surveyor','reviewer','admin')),
-    created_at TIMESTAMPTZ DEFAULT NOW()
+    id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    username      varchar(32)  NOT NULL UNIQUE,
+    password_hash varchar(100) NOT NULL,
+    display_name  varchar(50),
+    role          varchar(16)  NOT NULL DEFAULT 'surveyor'
+                  CHECK (role IN ('surveyor','reviewer','admin')),
+    is_active     boolean      NOT NULL DEFAULT true,
+    created_at    timestamptz  NOT NULL DEFAULT now()
 );
-CREATE INDEX idx_users_username ON users(username);
 
--- === 6.2 任务表 ===
 CREATE TABLE tasks (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    name VARCHAR(50) NOT NULL,
-    description TEXT,
-    owner_id UUID NOT NULL REFERENCES users(id),
-    status VARCHAR(20) DEFAULT 'pending'
-        CHECK (status IN ('pending','uploading','inferring','reviewing','done','failed')),
-    deadline DATE,
-    bbox GEOMETRY(POLYGON, 4326),
-    current_version INT NOT NULL DEFAULT 1,
-    created_at TIMESTAMPTZ DEFAULT NOW(),
-    updated_at TIMESTAMPTZ DEFAULT NOW()
+    id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    name            varchar(50)  NOT NULL UNIQUE,      -- 硬删除，所以直接用 UNIQUE
+    description     varchar(500),
+    assignee        varchar(50),
+    deadline        date,
+    status          varchar(16)  NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending','uploading','inferring','reviewing','done','failed')),
+    owner_id        uuid NOT NULL REFERENCES users(id),
+    current_version int  NOT NULL DEFAULT 0,
+    bbox            geometry(Polygon, 4326),           -- 所有影像 bbox 的并集外接矩形
+    created_at      timestamptz NOT NULL DEFAULT now(),
+    updated_at      timestamptz NOT NULL DEFAULT now()
 );
-CREATE INDEX idx_tasks_owner ON tasks(owner_id);
+CREATE INDEX idx_tasks_owner  ON tasks(owner_id);
 CREATE INDEX idx_tasks_status ON tasks(status);
-CREATE INDEX idx_tasks_bbox ON tasks USING GIST(bbox);
+CREATE INDEX idx_tasks_bbox   ON tasks USING GIST (bbox);
 
--- === 6.3 影像表 ===
 CREATE TABLE images (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    task_id UUID NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-    filename VARCHAR(255) NOT NULL,
-    file_path TEXT NOT NULL,
-    width INT NOT NULL,
-    height INT NOT NULL,
-    file_size BIGINT,
-    crs VARCHAR(20),
-    bbox GEOMETRY(POLYGON, 4326),
-    patches_count INT DEFAULT 0,
-    uploaded_at TIMESTAMPTZ DEFAULT NOW()
+    id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    task_id       uuid NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    filename      varchar(255) NOT NULL,
+    file_path     text NOT NULL,
+    preview_path  text,
+    size_bytes    bigint NOT NULL,
+    width         int NOT NULL,
+    height        int NOT NULL,
+    crs           varchar(64) NOT NULL,
+    resolution_m  double precision,
+    bbox          geometry(Polygon, 4326) NOT NULL,
+    patches_count int NOT NULL,
+    captured_at   timestamptz,
+    created_at    timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX idx_images_task ON images(task_id);
-CREATE INDEX idx_images_bbox ON images USING GIST(bbox);
+CREATE INDEX idx_images_bbox ON images USING GIST (bbox);
 
--- === 6.4 推理结果表 ===
+-- 每次点"开始分析"生成一个 batch_id，进度接口只统计最新一批
 CREATE TABLE inferences (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    image_id UUID NOT NULL REFERENCES images(id) ON DELETE CASCADE,
-    status VARCHAR(20) DEFAULT 'pending',
-    progress FLOAT DEFAULT 0,
-    started_at TIMESTAMPTZ,
-    finished_at TIMESTAMPTZ,
-    error_message TEXT
+    id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+    task_id       uuid NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    image_id      uuid NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+    batch_id      uuid NOT NULL,
+    status        varchar(16) NOT NULL DEFAULT 'queued'
+                  CHECK (status IN ('queued','running','succeeded','failed','cancelled')),
+    model         varchar(64),
+    tta           boolean NOT NULL DEFAULT false,
+    patches_total int NOT NULL DEFAULT 0,
+    patches_done  int NOT NULL DEFAULT 0,
+    current_patch int,
+    result_path   text,                 -- 回调送来的 features 先存成文件，等整批完成后统一入库
+    error         text,
+    created_at    timestamptz NOT NULL DEFAULT now(),
+    started_at    timestamptz,
+    finished_at   timestamptz
 );
+CREATE INDEX idx_inferences_batch ON inferences(task_id, batch_id);
 CREATE INDEX idx_inferences_image ON inferences(image_id);
 
--- === 6.5 多边形表(版本化管理) ===
+-- 多边形版本化："有效区间"模型（替代"每个版本存一份完整快照"）
+--   feature_id：稳定 ID，同一地块跨版本不变（契约要求的 id 就是它）
+--   [valid_from, valid_to)：这一行在哪些版本中有效；valid_to 为 NULL 表示到当前版本仍有效
+--   第 v 版的快照 = valid_from <= v AND (valid_to IS NULL OR valid_to > v)
 CREATE TABLE polygons (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    task_id UUID NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-    version INT NOT NULL DEFAULT 1,
-    class_id INT NOT NULL CHECK (class_id BETWEEN 0 AND 8),
-    confidence FLOAT,
-    geometry GEOMETRY(MULTIPOLYGON, 4326) NOT NULL,
-    source VARCHAR(20) DEFAULT 'ai' CHECK (source IN ('ai','manual')),
-    modified_by UUID REFERENCES users(id),
-    modified_at TIMESTAMPTZ DEFAULT NOW(),
-    is_deleted BOOLEAN DEFAULT FALSE
+    id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),   -- 行 ID（内部使用）
+    feature_id  uuid NOT NULL,                                -- 对外暴露的 id
+    task_id     uuid NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    class_id    smallint NOT NULL CHECK (class_id BETWEEN 0 AND 8),
+    confidence  real CHECK (confidence IS NULL OR confidence BETWEEN 0 AND 1),
+    source      varchar(8) NOT NULL CHECK (source IN ('ai','manual')),
+    geometry    geometry(MultiPolygon, 4326) NOT NULL,
+    valid_from  int NOT NULL,
+    valid_to    int,
+    reason      varchar(200),
+    modified_by uuid REFERENCES users(id),
+    modified_at timestamptz NOT NULL DEFAULT now(),
+    CHECK (valid_to IS NULL OR valid_to >= valid_from)
 );
-CREATE INDEX idx_polygons_task_version ON polygons(task_id, version);
-CREATE INDEX idx_polygons_geom ON polygons USING GIST(geometry);
-CREATE INDEX idx_polygons_class ON polygons(class_id);
+CREATE INDEX idx_polygons_task_ver ON polygons(task_id, valid_from, valid_to);
+CREATE INDEX idx_polygons_geom     ON polygons USING GIST (geometry);
+CREATE INDEX idx_polygons_class    ON polygons(class_id);
+CREATE UNIQUE INDEX uq_polygons_current ON polygons(feature_id) WHERE valid_to IS NULL;
 
--- === 6.6 版本表(审计追溯) ===
+-- 版本审计表：每个"数据版本"一行（版本号每 +1 就写一行）
 CREATE TABLE versions (
-    id SERIAL PRIMARY KEY,
-    task_id UUID NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-    version INT NOT NULL,
-    change_type VARCHAR(20),
-    changed_by UUID REFERENCES users(id),
-    change_log TEXT,
-    created_at TIMESTAMPTZ DEFAULT NOW(),
-    UNIQUE(task_id, version)
+    id            serial PRIMARY KEY,
+    task_id       uuid NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    version       int  NOT NULL,
+    change_type   varchar(16) NOT NULL
+                  CHECK (change_type IN ('ai_infer','create','update','delete','restore')),
+    change_log    text,
+    changed_by    uuid REFERENCES users(id),
+    changed_at    timestamptz NOT NULL DEFAULT now(),
+    polygon_count int NOT NULL DEFAULT 0,
+    affected_ids  uuid[] NOT NULL DEFAULT '{}',
+    UNIQUE (task_id, version)
 );
-CREATE INDEX idx_versions_task ON versions(task_id);
+CREATE INDEX idx_versions_task ON versions(task_id, version DESC);
+
+-- 提交、通过、驳回不改变数据版本号；写进 versions 会违反 UNIQUE(task_id, version)，所以单独建表
+CREATE TABLE reviews (
+    id          serial PRIMARY KEY,
+    task_id     uuid NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    version     int  NOT NULL,                      -- 审核时任务所处的版本
+    action      varchar(8) NOT NULL CHECK (action IN ('submit','approve','reject')),
+    comment     text,
+    reviewer_id uuid NOT NULL REFERENCES users(id),
+    created_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX idx_reviews_task ON reviews(task_id, created_at DESC);
+
+-- 面积计算收敛到一个函数里，属性卡、统计、导出、报告全部调用它，保证数值一致
+CREATE OR REPLACE FUNCTION fn_area_m2(g geometry) RETURNS double precision
+LANGUAGE sql IMMUTABLE AS $$
+    SELECT ST_Area(ST_Transform(g, 4526));
+$$;

@@ -1,22 +1,51 @@
-"""【负责人 D】统计 (F7)——签名已定,只填 TODO。(v2 再平衡:空间 SQL 归 D)
-红线: 直接调存储过程 sp_recalc_task_stats,禁止 Python 循环算面积。
-"""
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncSession
+"""面积统计（契约 27）。"""
+from uuid import UUID
 
-from app.db.database import get_session
-from app.schemas import StatsRow
+from fastapi import APIRouter, Depends, Query
+from sqlalchemy.orm import Session
 
-router = APIRouter(tags=["stats"])
+from app.db.models import User
+from app.deps import get_current_user, get_db
+from app.errors import validation_error
+from app.schemas import StatsOut
+from app.services import stats_service, task_service
+from app.task_state import ensure_action
 
-# class_id -> 中文名(唯一一份;前后端都别再维护类名表)
-CLASS_NAMES = {1: "背景", 2: "建筑", 3: "道路", 4: "水体", 5: "裸地", 6: "植被", 7: "农田"}
+router = APIRouter(prefix="/tasks", tags=["stats"])
 
 
-@router.get("/tasks/{task_id}/stats", response_model=list[StatsRow])
-async def get_stats(task_id: str, version: int | None = None,
-                    session: AsyncSession = Depends(get_session)) -> list[StatsRow]:
-    """TODO(D): SELECT * FROM sp_recalc_task_stats(:task_id, :version)
-    -> 映射 StatsRow(class_name 存储过程不返回,从上面 CLASS_NAMES 取)。"""
-    raise HTTPException(status.HTTP_501_NOT_IMPLEMENTED, "TODO by A")
+def _parse_bbox(raw: str | None) -> list[float] | None:
+    if not raw:
+        return None
+    try:
+        parts = [float(x) for x in raw.split(",")]
+    except ValueError:
+        raise validation_error("bbox 格式应为 minx,miny,maxx,maxy")
+    if len(parts) != 4:
+        raise validation_error("bbox 需要 4 个数字")
+    return parts
+
+
+def _parse_ids(raw: str | None) -> list[UUID] | None:
+    if not raw:
+        return None
+    try:
+        return [UUID(x.strip()) for x in raw.split(",") if x.strip()]
+    except ValueError:
+        raise validation_error("ids 必须是逗号分隔的 UUID")
+
+
+@router.get("/{task_id}/stats", response_model=StatsOut, summary="面积统计")
+def get_stats(
+    task_id: UUID,
+    version: int | None = Query(None),
+    bbox: str | None = Query(None),
+    ids: str | None = Query(None),
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    task = task_service.get_task_for_view(db, task_id, user)
+    ensure_action(task, "read_result")
+    return stats_service.get_stats(
+        db, task, version=version, bbox=_parse_bbox(bbox), ids=_parse_ids(ids)
+    )

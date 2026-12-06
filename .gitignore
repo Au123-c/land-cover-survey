@@ -24,3 +24,6 @@ models/*.pth
 # IDE
 .idea/
 .vscode/
+
+# runtime logs
+*.log

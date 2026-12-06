@@ -1,7 +1,18 @@
 # === 基础镜像:Python 3.10 + 系统依赖 ===
 FROM python:3.10.12-slim AS base
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+# 构建期源加速:国内网络直连 deb.debian.org / pypi.org 常常只有几十 KB/s。
+# 需要走官方源时:docker build --build-arg APT_MIRROR=deb.debian.org \
+#                              --build-arg PIP_INDEX_URL=https://pypi.org/simple ...
+ARG APT_MIRROR=mirrors.aliyun.com
+ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+ENV PIP_INDEX_URL=${PIP_INDEX_URL} \
+    PIP_DISABLE_PIP_VERSION_CHECK=1
+
+RUN if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
+        sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
+    fi && \
+    apt-get update && apt-get install -y --no-install-recommends \
     libgeos-dev libproj-dev proj-bin libgdal-dev gdal-bin \
     libpq-dev gcc g++ curl \
     && rm -rf /var/lib/apt/lists/*

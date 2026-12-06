@@ -1,23 +1,79 @@
-"""【负责人 A】B→A 的推理完成内部回调——签名已定,只填 TODO。
+"""内部回调（契约 §5）：推理服务完成后回写结果。
 
-数据格式见 docs/00-handoff-formats.md §1:推理容器(B)跑完全部 patch 后,
-POST 本端点把矢量化后的 features 交回,A 的 Celery 任务消费它写库。
-只允许容器网络内调用(不经过 nginx,不暴露到宿主机);不加 JWT,但
-TODO(A): 校验 X-Internal-Token 请求头与 config 里的密钥一致,防伪造。
+调用方是 inference 容器，只靠 X-Internal-Token 认证，不走用户 JWT。
 """
-from fastapi import APIRouter, HTTPException
+import json
+import logging
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import UUID
 
-from app.schemas import InferDonePayload
+from fastapi import APIRouter, Depends, Header, Response
+from sqlalchemy import select
+from sqlalchemy.orm import Session
 
-router = APIRouter(tags=["internal"])
+from app.config import settings
+from app.db.models import Inference
+from app.deps import get_db
+from app.errors import AppError, not_found
+from app.schemas import InferCallback
+
+logger = logging.getLogger(__name__)
+router = APIRouter(prefix="/internal", tags=["internal"])
 
 
-@router.post("/infer/{inference_id}/done", status_code=202)
-def infer_done(inference_id: str, payload: InferDonePayload) -> dict:
-    """TODO(A) 三步:
-    1) 校验 X-Internal-Token;inference_id 必须存在于 inferences 表且 status=running
-    2) features 塞进 Redis key 'features:{inference_id}'(等待中的 run_inference 任务消费)
-       ——不要在这里直接写库,写库职责在 inference_task.py,保持单一路径
-    3) return {"status": "accepted"}
-    """
-    raise HTTPException(status_code=501, detail="TODO by A")
+def _check_token(token: str | None) -> None:
+    if not settings.INTERNAL_TOKEN:
+        return
+    if token != settings.INTERNAL_TOKEN:
+        raise AppError(403, "FORBIDDEN", "内部令牌无效")
+
+
+@router.post("/infer/{inference_id}/done", status_code=200, summary="推理完成回调")
+def infer_done(
+    inference_id: UUID,
+    body: InferCallback,
+    x_internal_token: str | None = Header(None, alias="X-Internal-Token"),
+    db: Session = Depends(get_db),
+):
+    _check_token(x_internal_token)
+    row = db.get(Inference, inference_id)
+    if row is None:
+        raise not_found("推理任务")
+
+    if row.status == "cancelled":
+        logger.info("推理 %s 已取消，丢弃结果", inference_id)
+        return {"status": "ignored"}
+
+    now = datetime.now(timezone.utc)
+    if body.status == "failed":
+        row.status = "failed"
+        row.error = (body.error or "推理失败")[:500]
+        row.finished_at = now
+        db.commit()
+        return {"status": "failed"}
+
+    features = body.features
+    payload = None
+    if features is not None:
+        payload = features.model_dump() if hasattr(features, "model_dump") else features
+    result_dir = Path(settings.RESULT_DIR)
+    result_dir.mkdir(parents=True, exist_ok=True)
+    result_path = result_dir / f"{inference_id}.geojson"
+    result_path.write_text(
+        json.dumps(payload or {"type": "FeatureCollection", "features": []}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    row.result_path = str(result_path)
+    row.status = "succeeded"
+    row.patches_done = int(row.patches_total or 0)
+    row.current_patch = int(row.patches_total or 0)
+    row.finished_at = now
+    db.commit()
+    return {"status": "succeeded"}
+
+
+@router.get("/health", summary="内部健康检查")
+def health():
+    return {"status": "ok"}

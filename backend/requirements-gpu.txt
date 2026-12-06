@@ -1,10 +1,11 @@
-# GPU 推理依赖(inference 阶段,体积大单独分层;无 GPU 环境装不上不阻塞 base)
-# 安装失败时 Dockerfile 会回退 mock 模式,不影响联调
-torch==2.3.0
-torchvision==0.18.0
-# mmseg:OpenMMLab 官方语义分割工具箱(Apache-2.0)
---find-links https://download.openmmlab.com/mmcv/dist/cu121/torch2.3/index.html
-mmengine==0.10.4
-mmcv==2.2.0
-mmsegmentation==1.2.1
-mmpretrain==1.1.1
+# GPU 推理依赖（inference 阶段，体积大单独分层；装不上不阻塞 base 镜像）
+# 版本对齐课设技术栈：torch 2.1.0+cu121 / mmcv 2.1.0 / mmseg 1.2.2
+# numpy 必须 < 2：mmcv 2.x 与 numpy>=2 不兼容，装上 numpy 2.2 时 mmseg import 直接报错
+numpy==1.26.4
+torch==2.1.0
+torchvision==0.16.0
+--find-links https://download.openmmlab.com/mmcv/dist/cu121/torch2.1/index.html
+mmengine==0.10.3
+mmcv==2.1.0
+mmsegmentation==1.2.2
+mmpretrain==1.2.0

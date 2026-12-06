@@ -29,7 +29,7 @@
 - [ ] `training/` 组合 mmseg 官方 LoveDA 配置(参考 training/README.md)
 
 ### A(组长/后端编排)—— 等 D 的库 + B 的 mock 推理
-- [ ] 本地跑通 backend,确认 /docs 24 个接口可见(501 也算成功,全组信心锚点)
+- [ ] 本地跑通 backend,确认 /docs 32 个接口可见(501 也算成功,全组信心锚点)
 - [ ] `routers/auth.py` JWT 登录(第一个真实接口)
 - [ ] `routers/tasks.py` 任务 CRUD + `tasks/inference_task.py` Celery 流程
 - [ ] 组长职责:契约维护、PR 合并验收、盯两个硬日期

@@ -1,4 +1,4 @@
-"""【负责人 A】Celery 实例——本文件是完整实现,不用填,直接用。"""
+"""Celery 平台配置。"""
 import os
 
 from celery import Celery
@@ -9,7 +9,7 @@ celery_app = Celery(
     "lailcs",
     broker=REDIS_URL,
     backend=REDIS_URL,
-    include=["app.tasks.inference_task"],
+    include=["app.tasks.inference_task", "app.tasks.report_task"],
 )
 
 celery_app.conf.update(
@@ -18,5 +18,3 @@ celery_app.conf.update(
     task_track_started=True,
     result_expires=3600,
 )
-
-# 任务注册表:app/tasks/inference_task.py 中 @celery_app.task 装饰即自动挂上

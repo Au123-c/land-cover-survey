@@ -7,10 +7,9 @@ services:
       POSTGRES_USER: lailcs
       POSTGRES_PASSWORD: ${DB_PASSWORD}
       POSTGRES_DB: lailcs
+    ports: ["5432:5432"]
     volumes:
       - pgdata:/var/lib/postgresql/data
-      - ./backend/app/db/init:/docker-entrypoint-initdb.d
-    ports: ["5432:5432"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U lailcs"]
       interval: 10s
@@ -30,14 +29,16 @@ services:
     build:
       context: ./backend
       target: base
-    env_file: ./backend/.env
+    env_file:
+      - path: ./backend/.env
+        required: false
     depends_on:
       db: { condition: service_healthy }
       redis: { condition: service_healthy }
     ports: ["8000:8000"]
     volumes:
       - ./backend:/app
-      - uploads:/app/uploads
+      - uploads:/data/uploads
     healthcheck:
       # python:3.10-slim 无 curl,用 urllib 探活(/docs 可访问即 FastAPI 已就绪)
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/docs')"]
@@ -49,7 +50,9 @@ services:
     build:
       context: ./backend
       target: inference
-    env_file: ./backend/.env
+    env_file:
+      - path: ./backend/.env
+        required: false
     # 无 NVIDIA GPU 时注释掉 deploy 段;若构建日志显示 GPU 依赖安装失败,
     # 还须在此加 environment: MODEL_VARIANT=mock(镜像默认 loveda,无 mmseg 会在推理时报错)
     deploy:
@@ -62,21 +65,23 @@ services:
     ports: ["8001:8001"]
     volumes:
       - ./models:/app/models
-      - uploads:/app/uploads   # 必须与 backend 共享:推理服务要读上传的影像(handoff §1 image_path)
+      - uploads:/data/uploads   # 必须与 backend 共享:推理服务要读上传的影像(handoff §1 image_path)
 
   worker:
     build:
       context: ./backend
       target: base
-    command: celery -A app.celery_app:celery_app worker --loglevel=info
-    env_file: ./backend/.env
+    command: celery -A app.tasks.celery_app:celery_app worker --loglevel=info
+    env_file:
+      - path: ./backend/.env
+        required: false
     depends_on:
       redis: { condition: service_healthy }
       db: { condition: service_healthy }
       backend: { condition: service_healthy }
     volumes:
       - ./backend:/app
-      - uploads:/app/uploads
+      - uploads:/data/uploads
 
   frontend:
     build: ./frontend
