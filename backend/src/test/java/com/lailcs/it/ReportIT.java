@@ -78,6 +78,8 @@ class ReportIT extends IntegrationTestBase {
         assertTrue(raw.startsWith("%PDF"), "必须是 PDF");
         // 嵌入字体：TrueType/OpenType 会以 FontFile2/FontFile3 出现；缺失则中文在阅读器里是方块
         assertTrue(raw.contains("/FontFile2") || raw.contains("/FontFile3"), "PDF 必须内嵌中文字体");
+        assertTrue(java.util.regex.Pattern.compile("/BaseFont\\s*/NotoSansSC-Regular-Identity-H\\b")
+                .matcher(raw).find(), "中文 CFF 字体须完整嵌入，以保留调查报告的汉字笔画");
         // 地图截图：一页里至少有一个图像 XObject
         assertTrue(raw.contains("/Subtype /Image") || raw.contains("/Subtype/Image"), "PDF 必须包含地图截图");
     }

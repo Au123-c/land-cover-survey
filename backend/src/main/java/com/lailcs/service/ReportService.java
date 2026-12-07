@@ -256,9 +256,12 @@ public class ReportService {
             }
             try (InputStream in = ReportService.class.getResourceAsStream(CJK_FONT_RESOURCE)) {
                 if (in == null) throw new java.io.IOException("缺少字体资源 " + CJK_FONT_RESOURCE);
-                cjkCache = BaseFont.createFont("NotoSansSC-Regular.otf", BaseFont.IDENTITY_H,
+                BaseFont loaded = BaseFont.createFont("NotoSansSC-Regular.otf", BaseFont.IDENTITY_H,
                         BaseFont.EMBEDDED, false, in.readAllBytes(), null);
-                return cjkCache;
+                // OpenPDF 1.3 的 CFF 子集化会破坏部分汉字的笔画（例如“调”）。
+                loaded.setSubset(false);
+                cjkCache = loaded;
+                return loaded;
             } catch (Exception e) {
                 throw new IllegalStateException("无法加载调查报告所需的中文字体", e);
             }
