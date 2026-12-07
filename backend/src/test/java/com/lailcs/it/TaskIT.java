@@ -132,6 +132,12 @@ class TaskIT extends IntegrationTestBase {
         assertEquals(409, tooEarly.getStatusCode().value());
         assertEquals("TASK_STATE_INVALID", parse(tooEarly.getBody()).path("code").asText());
 
+        uploadTif(token, taskId);
+        assertEquals(1, jdbc.update("""
+                INSERT INTO inferences (task_id, image_id, batch_id, status, patches_total, patches_done, finished_at)
+                SELECT task_id, id, gen_random_uuid(), 'succeeded', patches_count, patches_count, now()
+                FROM images WHERE task_id = ?::uuid
+                """, taskId));
         forceStatus(taskId, "reviewing");
         jdbc.update("UPDATE tasks SET current_version = 3 WHERE id = ?::uuid", taskId);
 
@@ -142,12 +148,19 @@ class TaskIT extends IntegrationTestBase {
         assertEquals(3, afterSubmit.path("current_version").asInt(), "提交审核不改版本号");
         assertEquals("reviewing", afterSubmit.path("status").asText());
         assertEquals("submit", afterSubmit.path("last_review").path("action").asText());
+        String progressUrl = "/api/v1/tasks/" + taskId + "/progress";
+        assertEquals("succeeded", parse(get(progressUrl, token).getBody()).path("status").asText());
 
         String reviewer = login(REVIEWER, PWD);
         ResponseEntity<String> approved = post("/api/v1/tasks/" + taskId + "/review",
                 Map.of("action", "approve", "comment", "通过"), reviewer);
         assertEquals(200, approved.getStatusCode().value(), approved.getBody());
         assertEquals("done", parse(approved.getBody()).path("status").asText());
+        ResponseEntity<String> progress = get(progressUrl, token);
+        assertEquals(200, progress.getStatusCode().value(), progress.getBody());
+        JsonNode afterApproval = parse(progress.getBody());
+        assertEquals("succeeded", afterApproval.path("status").asText());
+        assertEquals(100, afterApproval.path("percent").asInt());
     }
 
     @Test

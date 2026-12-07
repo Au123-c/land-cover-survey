@@ -1,5 +1,5 @@
 # === 构建阶段 ===
-FROM node:20.10-alpine AS builder
+FROM node:22-alpine AS builder
 
 WORKDIR /app
 COPY package*.json ./
@@ -7,8 +7,8 @@ RUN npm ci --no-audit --no-fund
 
 COPY . .
 # 注意:VITE_ 变量是构建时注入,Docker build 前必须带好 --build-arg
-ARG VITE_API_BASE_URL=/api/v1
-ENV VITE_API_BASE_URL=$VITE_API_BASE_URL
+ARG VITE_USE_MOCK=false
+ENV VITE_USE_MOCK=$VITE_USE_MOCK
 RUN npm run build  # 输出到 dist/
 
 # === 运行阶段:仅含构建产物 + Nginx ===

@@ -7,12 +7,19 @@ import com.lailcs.common.ApiException;
 import com.lailcs.common.Classes;
 import com.lailcs.dto.PolygonDtos.PolygonFeature;
 import com.lailcs.repo.PolygonRepository.FeatureRow;
+import org.geotools.api.feature.simple.SimpleFeatureType;
+import org.geotools.api.referencing.FactoryException;
+import org.geotools.api.referencing.crs.CoordinateReferenceSystem;
+import org.geotools.api.referencing.operation.MathTransform;
+import org.geotools.api.referencing.operation.TransformException;
 import org.geotools.data.collection.ListFeatureCollection;
 import org.geotools.data.shapefile.ShapefileDataStore;
 import org.geotools.data.shapefile.ShapefileDataStoreFactory;
 import org.geotools.data.simple.SimpleFeatureCollection;
 import org.geotools.data.simple.SimpleFeatureIterator;
 import org.geotools.feature.simple.SimpleFeatureTypeBuilder;
+import org.geotools.geometry.jts.JTS;
+import org.geotools.referencing.CRS;
 import org.geotools.referencing.crs.DefaultGeographicCRS;
 import org.locationtech.jts.geom.Geometry;
 import org.springframework.stereotype.Service;
@@ -38,7 +45,7 @@ import java.util.zip.ZipOutputStream;
  *
  * <p>属性一律用 10 个短名（契约 §4.7），Shapefile 的字段名还有 10 字符上限，
  * 所以短名是硬要求而不是风格问题；.cpg 必须写 UTF-8，否则 QGIS 里中文属性是乱码。
- * KML 只允许 EPSG:4326（KML 规范本来就只有经纬度），传 4526 要在 controller 层就 422。
+ * GeoJSON 与 KML 使用 EPSG:4326，经投影的成果使用 Shapefile。
  */
 @Service
 public class ExportService {
@@ -72,6 +79,7 @@ public class ExportService {
         String safeName = taskName == null || taskName.isBlank() ? "export" : taskName;
         switch (format) {
             case "geojson" -> {
+                requireWgs84("GeoJSON", crs);
                 byte[] body = geojson(rows, version).getBytes(StandardCharsets.UTF_8);
                 // 契约 §4.7：单个 GeoJSON 超过 100MB 时打成 zip，避免浏览器/Leaflet 直接吃下几百兆
                 if (body.length > GEOJSON_ZIP_THRESHOLD) {
@@ -81,18 +89,26 @@ public class ExportService {
                 return new ExportResult(body, safeName + "_v" + version + ".geojson", "application/geo+json");
             }
             case "shapefile" -> {
-                byte[] body = shapefileZip(rows, version);
+                byte[] body = shapefileZip(rows, version, crs);
                 return new ExportResult(body, safeName + "_v" + version + ".zip", "application/zip");
             }
             case "kml" -> {
-                if (crs != null && !crs.equalsIgnoreCase("EPSG:4326")) {
-                    throw ApiException.validationError("KML 只支持 EPSG:4326", null);
-                }
+                requireWgs84("KML", crs);
                 byte[] body = kml(rows, version).getBytes(StandardCharsets.UTF_8);
                 return new ExportResult(body, safeName + "_v" + version + ".kml",
                         "application/vnd.google-earth.kml+xml");
             }
             default -> throw ApiException.validationError("format 只能是 geojson / shapefile / kml", null);
+        }
+    }
+
+    private static boolean isWgs84(String crs) {
+        return crs == null || "EPSG:4326".equalsIgnoreCase(crs);
+    }
+
+    private static void requireWgs84(String format, String crs) {
+        if (!isWgs84(crs)) {
+            throw ApiException.validationError(format + " 只支持 EPSG:4326，投影坐标请导出 Shapefile", null);
         }
     }
 
@@ -146,9 +162,21 @@ public class ExportService {
 
     // ---------------- Shapefile ----------------
 
-    private byte[] shapefileZip(List<FeatureRow> rows, int version) {
+    private byte[] shapefileZip(List<FeatureRow> rows, int version, String crs) {
+        boolean projected = "EPSG:4526".equalsIgnoreCase(crs);
+        if (!projected && !isWgs84(crs)) {
+            throw ApiException.validationError("Shapefile 只支持 EPSG:4326 或 EPSG:4526", null);
+        }
         Path tmp = null;
         try {
+            CoordinateReferenceSystem targetCrs = projected ? CRS.decode("EPSG:4526", true) : DefaultGeographicCRS.WGS84;
+            MathTransform transform = projected ? CRS.findMathTransform(DefaultGeographicCRS.WGS84, targetCrs, true) : null;
+            SimpleFeatureType featureType = schema(targetCrs);
+            List<org.geotools.api.feature.simple.SimpleFeature> list = new ArrayList<>();
+            for (FeatureRow row : rows) {
+                list.add(toSimpleFeature(row, version, featureType, transform));
+            }
+
             tmp = Files.createTempDirectory("lailcs-shp-");
             Path shp = tmp.resolve("export.shp");
             Map<String, Object> params = new HashMap<>();
@@ -156,27 +184,24 @@ public class ExportService {
             params.put("create spatial index", Boolean.FALSE);
 
             ShapefileDataStore store = (ShapefileDataStore) new ShapefileDataStoreFactory().createNewDataStore(params);
-            store.setCharset(StandardCharsets.UTF_8);
-            store.createSchema(schema());
-
-            List<org.geotools.api.feature.simple.SimpleFeature> list = new ArrayList<>();
-            for (FeatureRow row : rows) {
-                list.add(toSimpleFeature(row, version));
-            }
-            SimpleFeatureCollection collection = new ListFeatureCollection(store.getSchema(), list);
-            try (var writer = store.getFeatureWriterAppend(store.getTypeNames()[0], null)) {
-                try (SimpleFeatureIterator it = collection.features()) {
+            try {
+                store.setCharset(StandardCharsets.UTF_8);
+                store.createSchema(featureType);
+                SimpleFeatureCollection collection = new ListFeatureCollection(store.getSchema(), list);
+                try (var writer = store.getFeatureWriterAppend(store.getTypeNames()[0], null);
+                     SimpleFeatureIterator it = collection.features()) {
                     while (it.hasNext()) {
                         var src = it.next();
                         var dst = writer.next();
-                        for (int i = 0; i < schema().getAttributeCount(); i++) {
+                        for (int i = 0; i < featureType.getAttributeCount(); i++) {
                             dst.setAttribute(i, src.getAttribute(i));
                         }
                         writer.write();
                     }
                 }
+            } finally {
+                store.dispose();
             }
-            store.dispose();
 
             // .cpg 声明 UTF-8：QGIS 靠它正确解码 .dbf 里的中文
             Files.writeString(tmp.resolve("export.cpg"), "UTF-8", StandardCharsets.UTF_8);
@@ -194,7 +219,7 @@ public class ExportService {
                 }
             }
             return bos.toByteArray();
-        } catch (IOException e) {
+        } catch (IOException | FactoryException | TransformException e) {
             throw new ApiException(500, "INTERNAL_ERROR", "生成 Shapefile 失败：" + e.getMessage(), null);
         } finally {
             if (tmp != null) {
@@ -217,10 +242,10 @@ public class ExportService {
         }
     }
 
-    private org.geotools.api.feature.simple.SimpleFeatureType schema() {
+    private SimpleFeatureType schema(CoordinateReferenceSystem crs) {
         SimpleFeatureTypeBuilder b = new SimpleFeatureTypeBuilder();
         b.setName("polygon");
-        b.setCRS(DefaultGeographicCRS.WGS84);
+        b.setCRS(crs);
         // 必须是具体的 MultiPolygon.class：Shapefile writer 只接受"具体几何类型"的 schema，
         // 写成 Geometry.class 会在 createSchema 时抛
         // "Cannot create a shapefile whose geometry type is class org.locationtech.jts.geom.Geometry"，
@@ -239,12 +264,16 @@ public class ExportService {
         return b.buildFeatureType();
     }
 
-    private org.geotools.api.feature.simple.SimpleFeature toSimpleFeature(FeatureRow row, int version) {
+    private org.geotools.api.feature.simple.SimpleFeature toSimpleFeature(
+            FeatureRow row, int version, SimpleFeatureType featureType, MathTransform transform) throws TransformException {
         Geometry geom = toJts(row.geomJson());
         // schema 声明的 the_geom 是 MultiPolygon；DB 里也是 MultiPolygon，但历史数据/手工构造
         // 可能是单个 Polygon，这里统一包一层，避免 SimpleFeatureBuilder 类型校验失败。
         if (geom instanceof org.locationtech.jts.geom.Polygon poly) {
             geom = poly.getFactory().createMultiPolygon(new org.locationtech.jts.geom.Polygon[]{poly});
+        }
+        if (transform != null) {
+            geom = JTS.transform(geom, transform);
         }
         Object[] values = {
                 geom,
@@ -259,7 +288,7 @@ public class ExportService {
                 row.modByUsername(),
                 row.modifiedAt() == null ? null : row.modifiedAt().toString()
         };
-        return new org.geotools.feature.simple.SimpleFeatureBuilder(schema()).buildFeature(null, values);
+        return new org.geotools.feature.simple.SimpleFeatureBuilder(featureType).buildFeature(null, values);
     }
 
     // ---------------- KML ----------------

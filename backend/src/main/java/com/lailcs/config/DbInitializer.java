@@ -4,6 +4,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.core.io.ClassPathResource;
@@ -30,6 +31,7 @@ import java.sql.Statement;
  * 或者显式设置 <code>app.auto-init-db=false</code> 关掉本逻辑、改用 psql 手工灌。
  */
 @Component
+@ConditionalOnProperty(name = "app.auto-init-db", havingValue = "true", matchIfMissing = true)
 @Order(Ordered.HIGHEST_PRECEDENCE)
 public class DbInitializer implements ApplicationRunner {
 

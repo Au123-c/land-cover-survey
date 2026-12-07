@@ -131,6 +131,13 @@ class GeometryAndExportTest {
         }
         assertEquals(2, props.path("cls_id").asInt());
         assertEquals("建筑", props.path("cls_name").asText());
+        assertEquals(120.0, root.path("features").get(0).path("geometry").path("coordinates")
+                .get(0).get(0).get(0).get(0).asDouble());
+
+        ApiException e = assertThrows(ApiException.class,
+                () -> exports.export("geojson", "B1", 2, List.of(r), "EPSG:4526"));
+        assertEquals(422, e.getStatus());
+        assertTrue(e.getMessage().contains("EPSG:4326") && e.getMessage().contains("Shapefile"));
     }
 
     @Test
@@ -155,21 +162,44 @@ class GeometryAndExportTest {
         FeatureRow r = row(3, "{\"type\":\"MultiPolygon\",\"coordinates\":[[[[120.0,30.0],[120.01,30.0],[120.01,30.01],[120.0,30.0]]]]}");
         var result = exports.export("shapefile", "B1", 1, List.of(r), "EPSG:4326");
         assertEquals("application/zip", result.mediaType());
-        try (var zin = new java.util.zip.ZipInputStream(new java.io.ByteArrayInputStream(result.body()))) {
-            var names = new java.util.ArrayList<String>();
-            var cpg = new StringBuilder();
+        var entries = zipEntries(result.body());
+        for (String suffix : new String[]{".shp", ".shx", ".dbf", ".prj", ".cpg"}) {
+            assertTrue(entries.containsKey("export" + suffix), "zip 缺 " + suffix + " -> " + entries.keySet());
+        }
+        assertEquals("UTF-8", new String(entries.get("export.cpg"), java.nio.charset.StandardCharsets.UTF_8));
+        String wkt = new String(entries.get("export.prj"), java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue(wkt.contains("\"4326\""), wkt);
+        assertEquals(120.0, shapefileBounds(entries.get("export.shp")).getDouble(36), 0.000001);
+    }
+
+    @Test
+    @DisplayName("EPSG:4526 Shapefile：投影声明与米制坐标一致")
+    void shapefileUsesRequestedProjection() throws Exception {
+        FeatureRow r = row(3, SQUARE.replace("120.", "114."));
+        var result = exports.export("shapefile", "B1", 1, List.of(r), "EPSG:4526");
+        assertEquals("application/zip", result.mediaType());
+        var entries = zipEntries(result.body());
+        String wkt = new String(entries.get("export.prj"), java.nio.charset.StandardCharsets.UTF_8);
+        assertTrue(wkt.startsWith("PROJCS[") && wkt.contains("\"4526\""), wkt);
+        var bounds = shapefileBounds(entries.get("export.shp"));
+        assertEquals(38_500_000.0, bounds.getDouble(36), 0.01);
+        assertEquals(3_320_113.4, bounds.getDouble(44), 1.0);
+    }
+
+    private java.util.Map<String, byte[]> zipEntries(byte[] body) throws java.io.IOException {
+        var entries = new java.util.HashMap<String, byte[]>();
+        try (var zin = new java.util.zip.ZipInputStream(new java.io.ByteArrayInputStream(body))) {
             java.util.zip.ZipEntry entry;
             while ((entry = zin.getNextEntry()) != null) {
-                names.add(entry.getName());
-                if (entry.getName().endsWith(".cpg")) {
-                    cpg.append(new String(zin.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8));
-                }
+                entries.put(entry.getName(), zin.readAllBytes());
             }
-            for (String suffix : new String[]{".shp", ".shx", ".dbf", ".prj", ".cpg"}) {
-                assertTrue(names.stream().anyMatch(n -> n.endsWith(suffix)), "zip 缺 " + suffix + " -> " + names);
-            }
-            assertTrue(cpg.toString().contains("UTF-8"), "cpg 内容: " + cpg);
         }
+        return entries;
+    }
+
+    private java.nio.ByteBuffer shapefileBounds(byte[] body) {
+        // SHP 文件头从第 36 字节起依次存储 Xmin、Ymin、Xmax 和 Ymax。
+        return java.nio.ByteBuffer.wrap(body).order(java.nio.ByteOrder.LITTLE_ENDIAN);
     }
 
     @Test

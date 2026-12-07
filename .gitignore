@@ -1,6 +1,7 @@
 # 环境与密钥
 backend/.env
 *.env
+.env.*
 !.env.example
 
 # Java / Maven
@@ -28,6 +29,7 @@ logs/
 models/*.pth
 *.geotiff
 *.tif
+!/测试数据/Davis-USGS-NAIP.tif
 
 # IDE
 .idea/
@@ -35,3 +37,5 @@ models/*.pth
 
 # runtime logs
 *.log
+/.local-runtime/
+/frontend/public/assets/aistudio/

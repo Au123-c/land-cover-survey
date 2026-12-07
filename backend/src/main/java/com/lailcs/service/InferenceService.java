@@ -153,7 +153,7 @@ public class InferenceService {
 
     /**
      * 聚合状态。注意"全部 succeeded"不等于推理结束——必须等前端能看到的多边形版本
-     * 真正写完（任务转 reviewing）才算 succeeded，否则进度条会先 100% 再跳回去。
+     * 真正写完（任务转 reviewing，审核通过后为 done）才算 succeeded。
      */
     private String aggregateStatus(String taskStatus, List<InferenceRow> rows) {
         if (rows.stream().anyMatch(r -> "running".equals(r.status()))) {
@@ -168,7 +168,8 @@ public class InferenceService {
         if (rows.stream().allMatch(r -> "queued".equals(r.status()))) {
             return "queued";
         }
-        return TaskState.REVIEWING.equals(taskStatus) ? "succeeded" : "running";
+        boolean resultsCommitted = TaskState.REVIEWING.equals(taskStatus) || TaskState.DONE.equals(taskStatus);
+        return resultsCommitted ? "succeeded" : "running";
     }
 
     /** 取消：本批未完成的标 cancelled，任务回 uploading（已推部分丢弃）。 */
