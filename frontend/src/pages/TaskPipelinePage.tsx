@@ -8,6 +8,9 @@ import {
   type ChangeEvent,
 } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
+import { SurveyToolsNav } from '../components/SurveyToolsNav';
+import { surveyTools } from '../api/surveyTools';
+import { mainButton, toolButton } from '../components/SurveyControls';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertCircle,
@@ -388,6 +391,21 @@ export function TaskPipelinePage() {
     return isTaskOwner(task, user) || user.role === 'admin';
   }, [task, user]);
 
+  const [confirmManual, setConfirmManual] = useState(false);
+  const manual = useMutation({
+    mutationFn: (id: string) => surveyTools.startManual(id),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(['task',updated.id], updated);
+      void queryClient.invalidateQueries({queryKey:['tasks']});
+      void queryClient.invalidateQueries({queryKey:['task',updated.id]});
+      navigate('/tasks/' + updated.id + '/edit?tool=draw');
+    },
+    onError: (error) => {
+      pushToast('error', isEn ? 'Could not start manual mapping' : '未能开始人工绘图', error.message);
+      void queryClient.invalidateQueries({queryKey:['task',taskId]});
+    },
+  });
+
   const uploadMutation = useMutation({
     mutationFn: (files: File[]) => {
       setUploadPercent(0);
@@ -759,6 +777,17 @@ export function TaskPipelinePage() {
         </div>
       </div>
 
+      <SurveyToolsNav task={task} />
+      {!USE_MOCK && user?.role === 'surveyor' && isTaskOwner(task,user) && canStartInference(task) && images.length > 0 &&
+        <section className="flex flex-wrap items-center justify-between gap-3 rounded border border-slate-200 bg-white px-4 py-3">
+          <div><h2 className="text-sm font-semibold">{isEn ? 'Manual mapping from imagery' : '从影像开始人工绘图'}</h2>
+            <p className="mt-1 text-xs text-slate-600">{isEn ? 'Finish uploading scenes first. Starting manual mapping locks this image set and opens an empty editable version.' : '请先传齐影像。开始后将锁定本批影像，并在地图编辑器中建立空白版本，供你逐块描绘。'}</p></div>
+          <div className="flex gap-2">{confirmManual && <button className={toolButton} disabled={manual.isPending} onClick={() => setConfirmManual(false)}>{isEn ? 'Cancel' : '取消'}</button>}
+            <button className={mainButton} disabled={manual.isPending || startInferenceMutation.isPending || uploadMutation.isPending || deleteImageMutation.isPending}
+              onClick={() => confirmManual ? manual.mutate(task.id) : setConfirmManual(true)}>
+              {confirmManual ? (isEn ? 'Confirm and open editor' : '确认并进入编辑器') : (isEn ? 'Start manual mapping' : '开始人工绘图')}</button></div>
+        </section>}
+
       {/* 3-Step Pipeline Status Rail */}
       <div className="grid grid-cols-1 md:grid-cols-3 border border-[#E4E7EC] rounded bg-white divide-y md:divide-y-0 md:divide-x divide-[#E4E7EC]">
         {[
@@ -817,11 +846,11 @@ export function TaskPipelinePage() {
               <Layers className="w-4 h-4 text-[#1B4965]" />
               <h2 className="text-[14px] font-semibold text-[#18181B]">
                 {isEn
-                  ? 'Model Prediction Preview & Map Editing Handoff'
-                  : 'AI 模型预测图预览与地图修正衔接'}
+                  ? 'Survey polygons and map editing'
+                  : '调查图斑预览与地图编辑'}
               </h2>
               <span className="text-xs font-mono-tabular text-[#71717A]">
-                · {allFeatures.length} {isEn ? 'polygons' : '个预测图斑'}
+                · {allFeatures.length} {isEn ? 'polygons' : '个图斑'}
                 {lowConfidenceCount > 0 &&
                   ` · ${lowConfidenceCount} ${isEn ? 'low-conf (<50%)' : '处低置信度 (<50%)'}`}
               </span>
@@ -829,7 +858,7 @@ export function TaskPipelinePage() {
 
             <div className="flex flex-wrap items-center gap-3 text-xs">
               <label className="inline-flex items-center gap-1.5 text-[#52525B] select-none">
-                <span>{isEn ? 'Mask Opacity' : '预测图透明度'}</span>
+                <span>{isEn ? 'Overlay opacity' : '图斑透明度'}</span>
                 <input
                   type="range"
                   min={0}
@@ -950,7 +979,7 @@ export function TaskPipelinePage() {
               <div className="space-y-4">
                 <div>
                   <div className="text-xs font-semibold text-[#18181B]">
-                    {isEn ? '7-Class Prediction Breakdown' : '7 类预测结果概览'}
+                    {isEn ? 'Land cover classes' : '7 类地表覆盖概览'}
                   </div>
                   <p className="text-[11.5px] text-[#71717A] mt-0.5">
                     {USE_MOCK
@@ -1035,7 +1064,7 @@ export function TaskPipelinePage() {
                     {canEditMap
                       ? isEn
                         ? 'Continue to Map Editing & Correction'
-                        : '承接预测结果，进入地图编辑修正'
+                        : '进入地图查看与编辑图斑'
                       : isEn
                         ? 'Open in Map View'
                         : '进入地图查看成果'}
@@ -1194,8 +1223,8 @@ export function TaskPipelinePage() {
                     : '模型推理进行中，影像清单已锁定；如需增删影像请先取消当前推理。'
                   : hasPredictions
                     ? isEn
-                      ? 'Imagery set used for current prediction version (read-only after inference).'
-                      : '以下为本次推理所使用的航拍影像批次（已生成预测结果，清单只读）。'
+                      ? 'Source imagery for this survey version (read-only).'
+                      : '以下为当前调查版本使用的航拍影像，清单只读。'
                     : isEn
                       ? 'Read-only view (only task owner or admin can upload imagery).'
                       : '当前账号仅可查看影像清单（仅任务创建调查员或管理员可导入影像）。'}
@@ -1615,8 +1644,8 @@ export function TaskPipelinePage() {
                     <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-700" />
                     <div className="leading-relaxed">
                       {isEn
-                        ? `Segmentation completed (v${task.current_version}). Prediction polygons are loaded in the Map Editor.`
-                        : `模型已完成 7 类地表分割（当前版本 v${task.current_version}），预测图斑已写入地图工作区，可直接进入修正。`}
+                        ? `Survey workspace v${task.current_version} is ready. Open the map to view parcels.`
+                        : `图斑工作区已就绪（当前版本 v${task.current_version}），可进入地图查看成果。`}
                     </div>
                   </div>
                 )}
@@ -1712,7 +1741,7 @@ export function TaskPipelinePage() {
                     disabled={
                       images.length === 0 ||
                       !canStartInference(task) ||
-                      startInferenceMutation.isPending
+                      startInferenceMutation.isPending || manual.isPending
                     }
                     onClick={() => startInferenceMutation.mutate()}
                     className="w-full h-9 px-4 inline-flex items-center justify-center gap-2 text-xs font-medium text-white bg-[#1B4965] hover:bg-[#153A50] disabled:opacity-45 disabled:cursor-not-allowed rounded transition-colors cursor-pointer"

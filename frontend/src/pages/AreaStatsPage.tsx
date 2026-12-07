@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
+import { SurveyToolsNav } from '../components/SurveyToolsNav';
 import { useQueries, useQuery } from '@tanstack/react-query';
 import * as echarts from 'echarts';
 import {
@@ -683,6 +684,8 @@ export function AreaStatsPage() {
               {t('open_in_map')}
             </button>
           </div>
+
+          <SurveyToolsNav task={activeTask} />
 
           {/* 4-column hairline KPI strip */}
           <div className="grid grid-cols-2 divide-y divide-slate-200 rounded border border-slate-200 bg-white sm:grid-cols-4 sm:divide-x sm:divide-y-0">

@@ -1,5 +1,5 @@
 import { useState, useMemo, useEffect, useRef, useCallback } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type { MultiPolygon, Polygon } from 'geojson';
 import {
@@ -111,7 +111,8 @@ export function MapEditorPage() {
   const [devMenuOpen, setDevMenuOpen] = useState(false);
 
   // Map & GIS tool state (Satellite imagery as primary reference map)
-  const [toolMode, setToolMode] = useState<MapToolMode>('select');
+  const [search] = useSearchParams();
+  const [toolMode, setToolMode] = useState<MapToolMode>(() => search.get('tool') === 'draw' ? 'draw' : 'select');
   const [basemap, setBasemap] = useState<BasemapId>('satellite');
   const [showOrtho, setShowOrtho] = useState(false);
   const [orthoOpacity, setOrthoOpacity] = useState(0.65);
@@ -275,16 +276,19 @@ export function MapEditorPage() {
 
   // Reset toolMode to select if permission drops (e.g. role switched or task approved)
   useEffect(() => {
-    if (!editAllowed && toolMode !== 'select') {
+    if (task && !editAllowed && toolMode !== 'select') {
       setToolMode('select');
     }
-  }, [editAllowed, toolMode]);
+  }, [task, editAllowed, toolMode]);
 
   const invalidateTaskWorkspace = useCallback(() => {
     queryClient.invalidateQueries({ queryKey: ['task', taskId] });
     queryClient.invalidateQueries({ queryKey: ['task-polygons', taskId] });
     queryClient.invalidateQueries({ queryKey: ['task-stats', taskId] });
     queryClient.invalidateQueries({ queryKey: ['task-versions', taskId] });
+    queryClient.invalidateQueries({ queryKey: ['versions', taskId] });
+    queryClient.invalidateQueries({ queryKey: ['polygons', taskId] });
+    queryClient.invalidateQueries({ queryKey: ['stats', taskId] });
     queryClient.invalidateQueries({ queryKey: ['tasks'] });
   }, [queryClient, taskId]);
 
@@ -1806,6 +1810,7 @@ export function MapEditorPage() {
               <div className="flex-1 overflow-y-auto gis-scroll p-3.5 text-xs">
                 <div className="text-[11px] text-[#71717A] mb-3 leading-relaxed">
                   多边形每次修改生成新版本；提交与审核记录保留当前版本号。
+                  <Link className="mt-2 block font-medium text-[#0F4C81] underline" to={'/tasks/' + task.id + '/versions'}>打开版本对比与恢复</Link>
                 </div>
 
                 {versionsQuery.isLoading ? (

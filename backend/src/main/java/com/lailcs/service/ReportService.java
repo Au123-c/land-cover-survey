@@ -32,7 +32,7 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
+import java.time.format.DateTimeFormatter;
 import java.time.Duration;
 import java.util.List;
 import java.util.UUID;
@@ -43,8 +43,7 @@ import java.util.UUID;
  * <p>报告状态不建表：一次报告就是"一个文件 + 一个 Redis 键"，7 天后自动过期
  * （契约 §4.7 的 Report 数据结构决定了它不需要参与版本/审计）。
  *
- * <p>中文依赖字体：OpenPDF 自带的 Helvetica 没有中文字形，容器里也没有 CJK 字体时
- * 会退化成英文 key（building/road/...），保证报告永远能生成而不是 500。
+ * <p>报告内嵌中文字体，浏览器与离线阅读器均可使用。
  */
 @Service
 public class ReportService {
@@ -145,8 +144,13 @@ public class ReportService {
         addRow(info, "任务名称", task.name(), head, body);
         addRow(info, "任务 ID", task.id().toString(), head, body);
         addRow(info, "版本", "v" + version, head, body);
-        addRow(info, "状态", task.status(), head, body);
-        addRow(info, "生成时间", java.time.OffsetDateTime.now().toString(), head, body);
+        addRow(info, "任务当前状态", switch (task.status()) {
+            case "reviewing" -> "待审核";
+            case "done" -> "已完成";
+            default -> task.status();
+        }, head, body);
+        addRow(info, "生成时间", java.time.OffsetDateTime.now().format(
+                DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss XXX")), head, body);
         doc.add(info);
 
         // 地图截图（选填）：前端把当前地图 canvas 转 base64 PNG 传进来，直接嵌进报告
@@ -182,7 +186,8 @@ public class ReportService {
 
         List<StatsRow> rows = stats.recalc(task.id(), version, null, null);
         double total = rows.stream().mapToDouble(StatsRow::areaM2).sum();
-        doc.add(new Paragraph("面积统计（合计 " + String.format("%.2f", total) + " m²）", head));
+        doc.add(new Paragraph("分类图斑面积（合计 " + String.format("%.2f", total) + " m²）", head));
+        doc.add(new Paragraph("占比按各类图斑面积之和计算。调查边界内的覆盖率请查看范围质检。", body));
         PdfPTable statTable = new PdfPTable(new float[]{1.1f, 1.9f, 1.5f, 1.3f, 1.0f});
         statTable.setWidthPercentage(100);
         for (String h : new String[]{"class_id", "类别", "面积 m²", "面积 亩", "占比"}) {
@@ -231,16 +236,11 @@ public class ReportService {
     }
 
     /**
-     * 中文字体：优先用打包在 jar 里的 NotoSansSC（fonts/NotoSansSC-Regular.otf）。
-     *
-     * <p>为什么不直接用 "STSong-Light"：那是 PDF 阅读器内置的亚洲字体，OpenPDF 只写名字不嵌字体，
-     * 一旦阅读器没有该字体就整页变方块/空白（Chrome 内置 PDF 阅读器基本必现）。
-     * 自带 TTF/OTF 并用 IDENTITY_H + EMBEDDED 才能真正保证中文显示。
-     * 只有 classpath 里找不到字体时，才退回 Helvetica（英文可读，中文会丢，但不 500）。
+     * OpenPDF 的 Identity-H 编码以 glyph ID 写出字符。随包的 Noto Sans SC
+     * 保留原字形，CFF charset 的 CID 已与 glyph ID 一一对齐，避免嵌入后中文缺字。
      */
     private Font font(float size, int style) {
-        BaseFont bf = cjkFont();
-        return bf == null ? new Font(Font.HELVETICA, size, style) : new Font(bf, size, style);
+        return new Font(cjkFont(), size, style);
     }
 
     private static volatile BaseFont cjkCache;
@@ -255,19 +255,12 @@ public class ReportService {
                 return cjkCache;
             }
             try (InputStream in = ReportService.class.getResourceAsStream(CJK_FONT_RESOURCE)) {
-                if (in == null) {
-                    log.warn("classpath 里没有 {}，PDF 中文将退化为英文类名", CJK_FONT_RESOURCE);
-                    return null;
-                }
-                // BaseFont 需要文件路径：把 classpath 资源落到临时文件（进程内一次）
-                Path tmp = Files.createTempFile("lailcs-cjk-", ".otf");
-                tmp.toFile().deleteOnExit();
-                Files.copy(in, tmp, StandardCopyOption.REPLACE_EXISTING);
-                cjkCache = BaseFont.createFont(tmp.toString(), BaseFont.IDENTITY_H, BaseFont.EMBEDDED);
+                if (in == null) throw new java.io.IOException("缺少字体资源 " + CJK_FONT_RESOURCE);
+                cjkCache = BaseFont.createFont("NotoSansSC-Regular.otf", BaseFont.IDENTITY_H,
+                        BaseFont.EMBEDDED, false, in.readAllBytes(), null);
                 return cjkCache;
             } catch (Exception e) {
-                log.warn("加载中文字体失败，PDF 中文将退化为英文类名: {}", e.toString());
-                return null;
+                throw new IllegalStateException("无法加载调查报告所需的中文字体", e);
             }
         }
     }

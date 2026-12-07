@@ -1,6 +1,8 @@
 package com.lailcs.web;
 
+import com.lailcs.common.TaskState;
 import com.lailcs.dto.ImageDtos.ImageList;
+import org.springframework.transaction.annotation.Transactional;
 import com.lailcs.dto.ImageDtos.ImageOut;
 import com.lailcs.dto.ImageDtos.UploadResult;
 import com.lailcs.repo.UserRepository;
@@ -44,11 +46,12 @@ public class ImageController {
         this.users = users;
     }
 
+    @Transactional
     @PostMapping("/api/v1/tasks/{taskId}/images")
     public ResponseEntity<UploadResult> upload(@CurrentUser AuthPrincipal principal,
                                                @PathVariable UUID taskId,
                                                @RequestParam("files") List<MultipartFile> files) throws IOException {
-        tasks.getForEdit(principal, taskId, true);
+        TaskState.ensureAction(tasks.getForEdit(principal, taskId, true), "upload");
         return ResponseEntity.status(HttpStatus.CREATED).body(images.upload(taskId, files));
     }
 
@@ -58,10 +61,11 @@ public class ImageController {
         return new ImageList(images.list(taskId).stream().map(images::toImageOut).toList());
     }
 
+    @Transactional
     @DeleteMapping("/api/v1/images/{imageId}")
     public ResponseEntity<Void> delete(@CurrentUser AuthPrincipal principal, @PathVariable UUID imageId) {
         var image = images.get(imageId);
-        tasks.getForEdit(principal, image.taskId(), true);
+        TaskState.ensureAction(tasks.getForEdit(principal, image.taskId(), true), "upload");
         images.delete(imageId);
         return ResponseEntity.status(HttpStatus.NO_CONTENT).build();
     }

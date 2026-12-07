@@ -48,9 +48,13 @@ public class VersionController {
                                  @PathVariable int version) {
         TaskRow task = tasks.getForView(principal, taskId);
         TaskState.ensureAction(task, "read_result");
+        if (version < 1 || version > task.currentVersion()) {
+            throw com.lailcs.common.ApiException.validationError("请选择任务已有的成果版本", null);
+        }
         return polygons.list(taskId, version, null, null);
     }
 
+    @org.springframework.transaction.annotation.Transactional
     @PostMapping("/{version}/restore")
     public RestoreOut restore(@CurrentUser AuthPrincipal principal, @PathVariable UUID taskId,
                               @PathVariable int version, @Valid @RequestBody RestoreIn body) {

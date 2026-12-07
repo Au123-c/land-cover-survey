@@ -176,6 +176,7 @@
                 <includes>
                     <include>01-tables.sql</include>
                     <include>02-procedures.sql</include>
+                    <include>03-survey-areas.sql</include>
                 </includes>
             </resource>
         </resources>

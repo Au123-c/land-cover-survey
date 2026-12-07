@@ -76,7 +76,8 @@ public class InferenceService {
 
     /** 建批次：每张影像一条 queued，patches_total 取影像的切片数。 */
     @Transactional
-    public InferAccepted start(TaskRow task, String model, boolean tta, List<UUID> imageIds) {
+    public InferAccepted start(com.lailcs.security.AuthPrincipal principal, UUID taskId, String model, boolean tta, List<UUID> imageIds) {
+        TaskRow task = taskService.getForEdit(principal, taskId, true);
         TaskState.ensureAction(task, "infer");
 
         List<ImageRow> targets = new ArrayList<>();

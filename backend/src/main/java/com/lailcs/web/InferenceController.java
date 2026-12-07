@@ -43,8 +43,7 @@ public class InferenceController {
                                                @PathVariable UUID taskId,
                                                @RequestBody(required = false) InferStart body) {
         InferStart req = body == null ? new InferStart(null, null, null) : body;
-        TaskRow task = tasks.getForEdit(principal, taskId, true);
-        InferAccepted accepted = inference.start(task, req.model(),
+        InferAccepted accepted = inference.start(principal, taskId, req.model(),
                 Boolean.TRUE.equals(req.tta()), req.imageIds());
         // 用 (taskId, batchId) 入队；batchId 从第一条 inference 拿
         if (!accepted.inferenceIds().isEmpty()) {

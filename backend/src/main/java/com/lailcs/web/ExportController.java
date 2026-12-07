@@ -80,6 +80,9 @@ public class ExportController {
         com.lailcs.common.TaskState.ensureAction(task, "read_result");
         ReportRequest req = body == null ? new ReportRequest(null, null) : body;
         int v = req.version() == null ? task.currentVersion() : req.version();
+        if (v < 1 || v > task.currentVersion()) {
+            throw com.lailcs.common.ApiException.validationError("请选择任务已有的成果版本", null);
+        }
         ReportOut out = reports.create(task, v, req.mapSnapshot());
         return ResponseEntity.status(HttpStatus.ACCEPTED).body(out);
     }
@@ -91,6 +94,9 @@ public class ExportController {
                                        @RequestParam(defaultValue = "0") String download) {
         tasks.getForView(principal, taskId);
         ReportOut out = reports.get(reportId);
+        if (!taskId.equals(out.taskId())) {
+            throw com.lailcs.common.ApiException.notFound("报告");
+        }
         if ("1".equals(download) && "ready".equals(out.status())) {
             Path pdf = reports.path(reportId);
             if (!Files.exists(pdf)) {

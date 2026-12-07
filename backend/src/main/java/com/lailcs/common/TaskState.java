@@ -26,9 +26,9 @@ public final class TaskState {
     /** 允许的状态流转。 */
     public static final Map<String, Set<String>> TRANSITIONS = Map.of(
             PENDING, Set.of(UPLOADING),
-            UPLOADING, Set.of(PENDING, INFERRING),
+UPLOADING, Set.of(PENDING, INFERRING, REVIEWING),
             INFERRING, Set.of(REVIEWING, FAILED, UPLOADING),
-            FAILED, Set.of(INFERRING, PENDING),
+FAILED, Set.of(INFERRING, PENDING, REVIEWING),
             REVIEWING, Set.of(DONE),
             DONE, Set.of());
 
@@ -38,6 +38,7 @@ public final class TaskState {
             "delete_task", Set.of(PENDING, UPLOADING, REVIEWING, DONE, FAILED),
             "upload", Set.of(PENDING, UPLOADING, FAILED),
             "infer", Set.of(UPLOADING, FAILED),
+            "start_manual", Set.of(UPLOADING, FAILED),
             "cancel", Set.of(INFERRING),
             "edit_polygon", Set.of(REVIEWING),
             "review", Set.of(REVIEWING),

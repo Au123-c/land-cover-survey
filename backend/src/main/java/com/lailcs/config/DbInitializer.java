@@ -27,8 +27,8 @@ import java.sql.Statement;
  * PostgreSQL 的简单查询协议本来就支持一次发送多条语句，所以整份发过去最安全
  * （和 <code>psql -f</code> 的行为一致）。
  *
- * <p>幂等性：只在 users 表缺失时执行；已建库的部署完全不受影响。想强制重建表时删卷即可，
- * 或者显式设置 <code>app.auto-init-db=false</code> 关掉本逻辑、改用 psql 手工灌。
+ * <p>空库先初始化核心表，已有库也执行幂等的调查范围增量脚本。
+ * 设置 <code>app.auto-init-db=false</code> 可交给外部迁移程序处理。
  */
 @Component
 @ConditionalOnProperty(name = "app.auto-init-db", havingValue = "true", matchIfMissing = true)
@@ -48,17 +48,12 @@ public class DbInitializer implements ApplicationRunner {
 
     @Override
     public void run(ApplicationArguments args) {
-        if (schemaReady()) {
-            return;
-        }
-        log.info("users 表不存在，执行建表脚本（db/01-tables.sql + db/02-procedures.sql）");
-        for (String script : SCRIPTS) {
-            runScript(script);
-        }
         if (!schemaReady()) {
-            throw new IllegalStateException("建表脚本执行后仍找不到 users 表，请检查 jar 内 db/ 资源是否打包");
+            for (String script : SCRIPTS) {
+                runScript(script);
+            }
         }
-        log.info("建表完成：7 张表 + 4 个函数");
+        runScript("db/03-survey-areas.sql");
     }
 
     private boolean schemaReady() {

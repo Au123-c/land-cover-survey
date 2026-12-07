@@ -11,6 +11,7 @@ import { ReviewQueuePage } from './pages/ReviewQueuePage';
 import { ReviewWorkspacePage } from './pages/ReviewWorkspacePage';
 import { AreaStatsPage } from './pages/AreaStatsPage';
 import { TaskPipelinePage } from './pages/TaskPipelinePage';
+import { SurveyWorkspacePage } from './pages/SurveyWorkspacePage';
 import { AdminArchivePage } from './pages/AdminArchivePage';
 import { AdminSettingsPage } from './pages/AdminSettingsPage';
 import { PhaseTwoPlaceholderPage } from './pages/PhaseTwoPlaceholderPage';
@@ -169,6 +170,7 @@ export default function App() {
             }
           />
           <Route path="/tasks/:id/edit" element={<MapEditRouteGuard />} />
+          <Route path="/tasks/:id/quality" element={<RequireAuth><AppShell><SurveyWorkspacePage tool="quality" /></AppShell></RequireAuth>} />
 
           {/* Batch Aerial Imagery Upload & Model Inference Pipeline */}
           <Route
@@ -216,11 +218,7 @@ export default function App() {
             element={
               <RequireAuth>
                 <AppShell>
-                  <PhaseTwoPlaceholderPage
-                    code="P7 · /tasks/:id/versions"
-                    title="版本对比与回退"
-                    description="支持双版本时间线、差异高亮与版本回退。"
-                  />
+                  <SurveyWorkspacePage tool="versions" />
                 </AppShell>
               </RequireAuth>
             }
@@ -230,11 +228,7 @@ export default function App() {
             element={
               <RequireAuth>
                 <AppShell>
-                  <PhaseTwoPlaceholderPage
-                    code="P8 · /tasks/:id/report"
-                    title="报告预览"
-                    description="支持地图快照、分类面积汇总与 PDF 调查报告生成。"
-                  />
+                  <SurveyWorkspacePage tool="report" />
                 </AppShell>
               </RequireAuth>
             }

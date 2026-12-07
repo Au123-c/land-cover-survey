@@ -1244,12 +1244,14 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                     <BarChart3 className="w-3.5 h-3.5" />
                     <span>打开完整面积统计与报表</span>
                   </button>
+                  <Link to={'/tasks/' + task.id + '/report'} className="block rounded border border-[#D0D5DD] px-3 py-2 text-center text-xs font-medium text-[#1B4965] hover:bg-[#F7F8FA]">查看与下载调查报告</Link>
                 </div>
               </div>
             )}
 
             {rightTab === 'verdict' && !isDeliverableMode && (
               <div className="flex-1 overflow-y-auto gis-scroll p-4 space-y-4 text-xs">
+                <Link to={'/tasks/' + task.id + '/quality'} className="block rounded border border-[#D0D5DD] px-3 py-2 text-center text-xs font-medium text-[#1B4965] hover:bg-[#F7F8FA]">核对调查范围与图斑质量</Link>
                 {/* Compact Hairline Audit Summary Strip */}
                 <div className="grid grid-cols-4 border border-[#E4E7EC] rounded divide-x divide-[#E4E7EC] bg-[#FAFAFB] text-center">
                   <div className="py-2">

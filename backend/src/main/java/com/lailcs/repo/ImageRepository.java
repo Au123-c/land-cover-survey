@@ -47,6 +47,7 @@ public class ImageRepository {
     }
 
     /** 写入一行影像元数据；bbox 用 EWKT 文本（SRID=4326;POLYGON(...)）。 */
+    @org.springframework.transaction.annotation.Transactional(propagation = org.springframework.transaction.annotation.Propagation.NESTED)
     public void insert(UUID id, UUID taskId, String filename, String filePath, String previewPath,
                        long sizeBytes, int width, int height, String crs, Double resolutionM,
                        String bboxWkt, int patchesCount, String capturedAt) {
