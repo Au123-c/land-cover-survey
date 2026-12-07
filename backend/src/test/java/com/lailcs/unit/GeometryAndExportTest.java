@@ -157,6 +157,28 @@ class GeometryAndExportTest {
     }
 
     @Test
+    void kmlPreservesSeparatePartsAndHoles() throws Exception {
+        String geometry = """
+                {"type":"MultiPolygon","coordinates":[
+                  [[[117,30],[117.1,30],[117.1,30.1],[117,30.1],[117,30]],
+                   [[117.01,30.01],[117.01,30.02],[117.02,30.02],[117.02,30.01],[117.01,30.01]]],
+                  [[[117.3,30],[117.4,30],[117.4,30.1],[117.3,30]]]]}
+                """;
+        var file = exports.export("kml", "复合地块", 2, List.of(row(7, geometry)), "EPSG:4326");
+        var doc = javax.xml.parsers.DocumentBuilderFactory.newInstance().newDocumentBuilder()
+                .parse(new java.io.ByteArrayInputStream(file.body()));
+        var parts = (org.w3c.dom.Element) doc.getElementsByTagName("MultiGeometry").item(0);
+        assertEquals(2, parts.getElementsByTagName("Polygon").getLength());
+        assertEquals(2, parts.getElementsByTagName("outerBoundaryIs").getLength());
+        assertEquals(1, parts.getElementsByTagName("innerBoundaryIs").getLength());
+        var rings = parts.getElementsByTagName("coordinates");
+        for (int i = 0; i < rings.getLength(); i++) {
+            String[] points = rings.item(i).getTextContent().trim().split("\\s+");
+            assertEquals(points[0], points[points.length - 1]);
+        }
+    }
+
+    @Test
     @DisplayName("Shapefile：zip 内含 .shp/.shx/.dbf/.prj/.cpg，且 .cpg 是 UTF-8")
     void shapefileZip() throws Exception {
         FeatureRow r = row(3, "{\"type\":\"MultiPolygon\",\"coordinates\":[[[[120.0,30.0],[120.01,30.0],[120.01,30.01],[120.0,30.0]]]]}");

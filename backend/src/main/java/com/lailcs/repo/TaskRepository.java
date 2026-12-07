@@ -96,8 +96,9 @@ public class TaskRepository {
             args.add("{" + String.join(",", statuses) + "}");
         }
         if (keyword != null && !keyword.isBlank()) {
-            sb.append(" AND name ILIKE ?");
-            args.add("%" + keyword.trim() + "%");
+            sb.append(" AND (name ILIKE ? OR description ILIKE ? OR assignee ILIKE ?)");
+            String pattern = "%" + keyword.trim() + "%";
+            args.addAll(List.of(pattern, pattern, pattern));
         }
         return sb.toString();
     }

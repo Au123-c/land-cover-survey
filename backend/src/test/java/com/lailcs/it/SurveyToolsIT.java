@@ -23,6 +23,26 @@ class SurveyToolsIT extends IntegrationTestBase {
     }
 
     @Test
+    void narrowGapAlongSubdividedLongBoundary() throws Exception {
+        String owner = login(SURVEYOR, PWD);
+        String id = createTask(owner, "长边狭缝");
+        String path = "/api/v1/tasks/" + id;
+        uploadTif(owner, id);
+        assertEquals(200, save(path, owner, 0, rectangle(117,30.8,117.6,31.1)).getStatusCode().value());
+        post(path + "/manual", Map.of(), owner);
+        var edge = List.of(List.of(117.0,30.800001), List.of(117.2,30.800001),
+                List.of(117.4,30.800001), List.of(117.6,30.800001), List.of(117.6,31.1),
+                List.of(117.0,31.1), List.of(117.0,30.800001));
+        var shape = Map.of("type","Polygon","coordinates",List.of(edge));
+        assertEquals(201, post(path + "/polygons", Map.of("base_version",1,"class_id",7,"geometry",shape), owner).getStatusCode().value());
+        JsonNode quality = parse(get(path + "/survey-area/quality", owner).getBody());
+        double scope = quality.path("scope_m2").asDouble();
+        double gap = quality.path("gap_m2").asDouble();
+        assertTrue(gap > 0 && gap < scope * 0.00001);
+        assertEquals(scope, gap + quality.path("covered_m2").asDouble(), scope * 0.000001);
+    }
+
+    @Test
     void manualMappingAndRevisionChecks() throws Exception {
         String owner = login(SURVEYOR, PWD);
         String reviewer = login(REVIEWER, PWD);

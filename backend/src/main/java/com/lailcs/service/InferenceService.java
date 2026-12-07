@@ -16,6 +16,8 @@ import com.lailcs.dto.StatsDtos.ProgressOut;
 import com.lailcs.repo.ImageRepository;
 import com.lailcs.repo.InferenceRepository;
 import com.lailcs.repo.PolygonRepository;
+import com.lailcs.repo.TaskRepository;
+import com.lailcs.security.AuthPrincipal;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -58,17 +60,19 @@ public class InferenceService {
     private final ImageRepository images;
     private final PolygonRepository polygons;
     private final TaskService taskService;
+    private final TaskRepository tasks;
     private final AppProperties props;
     private final ObjectMapper json;
     private final StringRedisTemplate redis;
 
     public InferenceService(InferenceRepository inferences, ImageRepository images, PolygonRepository polygons,
-                            TaskService taskService, AppProperties props, ObjectMapper json,
+                            TaskService taskService, TaskRepository tasks, AppProperties props, ObjectMapper json,
                             StringRedisTemplate redis) {
         this.inferences = inferences;
         this.images = images;
         this.polygons = polygons;
         this.taskService = taskService;
+        this.tasks = tasks;
         this.props = props;
         this.json = json;
         this.redis = redis;
@@ -76,7 +80,7 @@ public class InferenceService {
 
     /** 建批次：每张影像一条 queued，patches_total 取影像的切片数。 */
     @Transactional
-    public InferAccepted start(com.lailcs.security.AuthPrincipal principal, UUID taskId, String model, boolean tta, List<UUID> imageIds) {
+    public InferAccepted start(AuthPrincipal principal, UUID taskId, String model, boolean tta, List<UUID> imageIds) {
         TaskRow task = taskService.getForEdit(principal, taskId, true);
         TaskState.ensureAction(task, "infer");
 
@@ -139,6 +143,7 @@ public class InferenceService {
         InferenceRow running = rows.stream().filter(r -> "running".equals(r.status())).findFirst().orElse(null);
         String error = rows.stream().filter(r -> "failed".equals(r.status()))
                 .map(InferenceRow::error).filter(java.util.Objects::nonNull).findFirst().orElse(null);
+        if (error == null && "failed".equals(status)) error = "推理结果未能写入任务，可重新开始分析";
         java.time.OffsetDateTime finished = rows.stream().map(InferenceRow::finishedAt)
                 .filter(java.util.Objects::nonNull).max(java.time.OffsetDateTime::compareTo).orElse(null);
 
@@ -157,6 +162,10 @@ public class InferenceService {
      * 真正写完（任务转 reviewing，审核通过后为 done）才算 succeeded。
      */
     private String aggregateStatus(String taskStatus, List<InferenceRow> rows) {
+        if (TaskState.UPLOADING.equals(taskStatus)) return "cancelled";
+        if (TaskState.FAILED.equals(taskStatus)) {
+            return "failed";
+        }
         if (rows.stream().anyMatch(r -> "running".equals(r.status()))) {
             return "running";
         }
@@ -175,7 +184,8 @@ public class InferenceService {
 
     /** 取消：本批未完成的标 cancelled，任务回 uploading（已推部分丢弃）。 */
     @Transactional
-    public void cancel(TaskRow task) {
+    public void cancel(AuthPrincipal principal, UUID taskId) {
+        TaskRow task = taskService.getForEdit(principal, taskId, true);
         TaskState.ensureAction(task, "cancel");
         UUID batchId = inferences.latestBatchId(task.id()).orElse(null);
         if (batchId != null) {
@@ -190,14 +200,15 @@ public class InferenceService {
      * （存储过程允许 NULL 跳过乐观锁，只有 worker 能用这个口子）。
      */
     @Transactional
-    public int commitResults(TaskRow task, UUID batchId, String changeLog) {
-        if (!TaskState.INFERRING.equals(task.status())) {
-            throw new ApiException(409, "TASK_STATE_INVALID", "任务已不在分析中，忽略本次结果", null);
+    public Integer commitResults(UUID taskId, UUID batchId, String changeLog) {
+        TaskRow task = lockActiveBatch(taskId, batchId);
+        if (task == null) {
+            return null;
         }
         ArrayNode ops = json.createArrayNode();
         for (InferenceRow row : inferences.listByBatch(task.id(), batchId)) {
             if (!"succeeded".equals(row.status()) || row.resultPath() == null) {
-                continue;
+                return null;
             }
             Path file = Path.of(row.resultPath());
             if (!Files.exists(file)) {
@@ -238,6 +249,21 @@ public class InferenceService {
                 changeLog == null ? "AI 推理" : changeLog, null, opsJson);
         taskService.transition(task, TaskState.REVIEWING);
         return result.version();
+    }
+
+    /** 取消、重试和结果提交共用任务行锁，旧批次的收尾不能改变新批次。 */
+    private TaskRow lockActiveBatch(UUID taskId, UUID batchId) {
+        TaskRow task = tasks.findByIdForUpdate(taskId).orElse(null);
+        if (task == null || !TaskState.INFERRING.equals(task.status())) return null;
+        return inferences.latestBatchId(taskId).filter(batchId::equals).isPresent() ? task : null;
+    }
+
+    @Transactional
+    public void failBatchIfActive(UUID taskId, UUID batchId, String error) {
+        TaskRow task = lockActiveBatch(taskId, batchId);
+        if (task == null) return;
+        inferences.failUnfinishedBatch(taskId, batchId, error);
+        taskService.transition(task, TaskState.FAILED);
     }
 
     public void markFailed(UUID inferenceId, String error) {

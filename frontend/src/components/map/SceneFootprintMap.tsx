@@ -49,7 +49,7 @@ function FitSceneController({
     map.fitBounds(bboxToLeafletBounds(targetBBox), {
       padding: [28, 28],
       maxZoom: 18,
-      animate: true,
+      animate: false,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [map, key]);
@@ -74,6 +74,7 @@ export function SceneFootprintMap({
       <MapContainer
         center={center}
         zoom={15}
+        zoomAnimation={false}
         minZoom={3}
         maxZoom={20}
         zoomControl={true}

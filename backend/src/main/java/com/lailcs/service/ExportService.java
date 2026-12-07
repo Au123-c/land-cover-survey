@@ -319,31 +319,36 @@ public class ExportService {
             sb.append("<Style><PolyStyle><color>")
                     .append(kmlColor(Classes.color(row.classId())))
                     .append("</color></PolyStyle></Style>\n");
-            sb.append("<Polygon><outerBoundaryIs><LinearRing><coordinates>");
             Geometry geom = toJts(row.geomJson());
-            appendCoords(sb, geom);
-            sb.append("</coordinates></LinearRing></outerBoundaryIs></Polygon>\n");
+            boolean multipart = geom.getNumGeometries() > 1;
+            if (multipart) sb.append("<MultiGeometry>");
+            for (int i = 0; i < geom.getNumGeometries(); i++) {
+                var polygon = (org.locationtech.jts.geom.Polygon) geom.getGeometryN(i);
+                sb.append("<Polygon>");
+                appendKmlRing(sb, polygon.getExteriorRing(), true);
+                for (int hole = 0; hole < polygon.getNumInteriorRing(); hole++) {
+                    appendKmlRing(sb, polygon.getInteriorRingN(hole), false);
+                }
+                sb.append("</Polygon>");
+            }
+            if (multipart) sb.append("</MultiGeometry>");
             sb.append("</Placemark>\n");
         }
         sb.append("</Document></kml>\n");
         return sb.toString();
     }
 
-    private void appendCoords(StringBuilder sb, Geometry geom) {
-        for (int gi = 0; gi < geom.getNumGeometries(); gi++) {
-            Geometry g = geom.getGeometryN(gi);
-            if (!(g instanceof org.locationtech.jts.geom.Polygon poly)) {
-                continue;
-            }
-            var coords = poly.getExteriorRing().getCoordinates();
-            for (int i = 0; i < coords.length; i++) {
-                if (i > 0) {
-                    sb.append(' ');
-                }
-                sb.append(String.format(java.util.Locale.ROOT, "%.7f,%.7f,0", coords[i].x, coords[i].y));
-            }
-            sb.append(' ');
+    private void appendKmlRing(StringBuilder sb, org.locationtech.jts.geom.LineString ring, boolean exterior) {
+        String boundary = exterior ? "outerBoundaryIs" : "innerBoundaryIs";
+        sb.append('<').append(boundary).append("><LinearRing><coordinates>");
+        var coords = ring.getCoordinates();
+        boolean reverse = org.locationtech.jts.algorithm.Orientation.isCCW(coords) != exterior;
+        for (int i = 0; i < coords.length; i++) {
+            if (i > 0) sb.append(' ');
+            var point = coords[reverse ? coords.length - 1 - i : i];
+            sb.append(point.x).append(',').append(point.y).append(",0");
         }
+        sb.append("</coordinates></LinearRing></").append(boundary).append('>');
     }
 
     /** #RRGGBB → KML 的 aabbggrr。 */

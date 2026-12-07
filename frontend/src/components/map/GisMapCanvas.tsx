@@ -477,6 +477,7 @@ export function GisMapCanvas(props: GisMapCanvasProps) {
 
   return (
     <MapContainer
+      zoomAnimation={false}
       center={center}
       zoom={16}
       maxZoom={20}

@@ -27,7 +27,7 @@ public class SurveyAreaRepository {
 
     public Boundary latest(UUID taskId) {
         return jdbc.query("""
-                SELECT revision, ST_AsGeoJSON(geometry, 9), fn_area_m2(geometry), updated_at
+                SELECT revision, ST_AsGeoJSON(geometry, 9), fn_survey_area_m2(geometry), updated_at
                 FROM task_survey_areas WHERE task_id = ? ORDER BY revision DESC LIMIT 1
                 """, (rs, i) -> new Boundary(rs.getInt(1), geometry(rs.getString(2)),
                 rs.getDouble(3), rs.getObject(4, OffsetDateTime.class)), taskId)
@@ -71,8 +71,8 @@ public class SurveyAreaRepository {
                            ST_CollectionExtract(ST_Difference(m.geom,s.geom),3) AS outside
                     FROM scope s CROSS JOIN mosaic m CROSS JOIN duplicate d
                 )
-                SELECT fn_area_m2(boundary), fn_area_m2(covered), fn_area_m2(gaps),
-                       fn_area_m2(overlap_geom), fn_area_m2(outside),
+                SELECT fn_survey_area_m2(boundary), fn_survey_area_m2(covered), fn_survey_area_m2(gaps),
+                       fn_survey_area_m2(overlap_geom), fn_survey_area_m2(outside),
                        CASE WHEN NOT ST_IsEmpty(gaps) THEN ST_AsGeoJSON(gaps,9) END,
                        CASE WHEN NOT ST_IsEmpty(overlap_geom) THEN ST_AsGeoJSON(overlap_geom,9) END,
                        CASE WHEN NOT ST_IsEmpty(outside) THEN ST_AsGeoJSON(outside,9) END FROM regions

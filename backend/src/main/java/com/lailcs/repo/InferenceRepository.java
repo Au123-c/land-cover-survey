@@ -50,6 +50,10 @@ public class InferenceRepository {
         return jdbc.query("SELECT * FROM inferences WHERE id = ?", MAP, id).stream().findFirst();
     }
 
+    public Optional<InferenceRow> findByIdForUpdate(UUID id) {
+        return jdbc.query("SELECT * FROM inferences WHERE id = ? FOR UPDATE", MAP, id).stream().findFirst();
+    }
+
     /** 任务最新一批的 batch_id（进度与取消都以"最近一批"为准）。 */
     public Optional<UUID> latestBatchId(UUID taskId) {
         List<UUID> ids = jdbc.queryForList(
@@ -63,27 +67,40 @@ public class InferenceRepository {
                 MAP, taskId, batchId);
     }
 
-    public void markRunning(UUID id) {
-        jdbc.update("UPDATE inferences SET status = 'running', started_at = COALESCE(started_at, now()) WHERE id = ?",
-                id);
+    public boolean markRunning(UUID id) {
+        return jdbc.update("""
+                UPDATE inferences SET status = 'running', started_at = now()
+                WHERE id = ? AND status = 'queued'
+                """, id) == 1;
     }
 
     public void updateProgress(UUID id, int patchesDone, Integer currentPatch) {
-        jdbc.update("UPDATE inferences SET patches_done = ?, current_patch = ? WHERE id = ?",
-                patchesDone, currentPatch, id);
+        jdbc.update("""
+                UPDATE inferences SET patches_done = ?, current_patch = ?
+                WHERE id = ? AND status = 'running' AND patches_done <= ? AND ? <= patches_total
+                """, patchesDone, currentPatch, id, patchesDone, patchesDone);
     }
 
     public void markSucceeded(UUID id, String resultPath) {
         jdbc.update("""
                 UPDATE inferences SET status = 'succeeded', patches_done = patches_total,
                        result_path = ?, current_patch = NULL, finished_at = now()
-                WHERE id = ?
+                WHERE id = ? AND status IN ('queued', 'running')
                 """, resultPath, id);
     }
 
     public void markFailed(UUID id, String error) {
-        jdbc.update("UPDATE inferences SET status = 'failed', error = ?, finished_at = now() WHERE id = ?",
-                error, id);
+        jdbc.update("""
+                UPDATE inferences SET status = 'failed', error = ?, finished_at = now()
+                WHERE id = ? AND status IN ('queued', 'running')
+                """, error, id);
+    }
+
+    public void failUnfinishedBatch(UUID taskId, UUID batchId, String error) {
+        jdbc.update("""
+                UPDATE inferences SET status = 'failed', error = ?, finished_at = now()
+                WHERE task_id = ? AND batch_id = ? AND status IN ('queued', 'running')
+                """, error, taskId, batchId);
     }
 
     public void markCancelled(UUID id) {

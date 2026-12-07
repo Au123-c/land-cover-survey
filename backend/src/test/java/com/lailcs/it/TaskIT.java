@@ -1,12 +1,16 @@
 package com.lailcs.it;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.lailcs.repo.InferenceRepository;
+import com.lailcs.service.InferenceService;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -14,6 +18,32 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** 任务 CRUD、权限、分页与审核闭环（契约 §4.2）。 */
 class TaskIT extends IntegrationTestBase {
+    @Autowired InferenceService inferenceService;
+    @Autowired InferenceRepository inferenceRows;
+
+    @Test
+    void cancelledBatchCannotOverwriteImmediateRetry() {
+        String token = login(SURVEYOR, PWD);
+        UUID taskId = UUID.fromString(createTask(token, "取消后重新分析"));
+        String path = "/api/v1/tasks/" + taskId;
+        uploadTif(token, taskId.toString());
+        UUID first = UUID.fromString(parse(post(path + "/infer", Map.of(), token).getBody())
+                .path("inference_ids").get(0).asText());
+        UUID oldBatch = inferenceRows.findById(first).orElseThrow().batchId();
+        assertTrue(inferenceRows.markRunning(first));
+        assertEquals(200, post(path + "/cancel", Map.of(), token).getStatusCode().value());
+        UUID next = UUID.fromString(parse(post(path + "/infer", Map.of(), token).getBody())
+                .path("inference_ids").get(0).asText());
+        inferenceRows.markSucceeded(first, "ignored.geojson");
+        inferenceRows.markFailed(first, "迟到的结果");
+        assertFalse(inferenceRows.markRunning(first));
+        inferenceService.failBatchIfActive(taskId, oldBatch, "旧批次退出");
+        org.junit.jupiter.api.Assertions.assertNull(inferenceService.commitResults(taskId, oldBatch, "旧批次"));
+        assertEquals("cancelled", inferenceRows.findById(first).orElseThrow().status());
+        assertEquals("queued", inferenceRows.findById(next).orElseThrow().status());
+        assertEquals("inferring", taskOf(token, taskId.toString()).path("status").asText());
+        assertEquals(0, taskOf(token, taskId.toString()).path("current_version").asInt());
+    }
 
     @Test
     @DisplayName("建任务：201、pending、current_version=0、owner 正确、image_count=0、bbox=null")
@@ -84,6 +114,12 @@ class TaskIT extends IntegrationTestBase {
 
         JsonNode hangzhou = parse(get("/api/v1/tasks?keyword=杭州", token).getBody());
         assertEquals(2, hangzhou.path("total").asInt());
+        String id = createTask(token, "沿河调查");
+        patch("/api/v1/tasks/" + id, Map.of("description", "冬季复测", "assignee", "王明远"), token);
+        for (String term : List.of("冬季", "王明远")) {
+            assertEquals(id, parse(get("/api/v1/tasks?keyword=" + term, token).getBody())
+                    .path("items").get(0).path("id").asText());
+        }
     }
 
     @Test

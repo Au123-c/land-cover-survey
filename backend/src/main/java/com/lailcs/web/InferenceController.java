@@ -61,8 +61,7 @@ public class InferenceController {
 
     @PostMapping("/cancel")
     public TaskOut cancel(@CurrentUser AuthPrincipal principal, @PathVariable UUID taskId) {
-        TaskRow task = tasks.getForEdit(principal, taskId, true);
-        inference.cancel(task);
+        inference.cancel(principal, taskId);
         return tasks.get(principal, taskId);
     }
 }

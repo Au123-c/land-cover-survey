@@ -94,10 +94,20 @@ public class InferenceWorker {
             log.warn("无法解析队列消息: {}", message);
             return;
         }
+        UUID taskId;
+        UUID batchId;
         try {
-            runBatch(UUID.fromString(parts[0]), UUID.fromString(parts[1]));
+            taskId = UUID.fromString(parts[0]);
+            batchId = UUID.fromString(parts[1]);
+        } catch (IllegalArgumentException e) {
+            log.warn("无法解析推理批次标识: {}", message);
+            return;
+        }
+        try {
+            runBatch(taskId, batchId);
         } catch (Exception e) {
             log.error("批次执行失败 {}: {}", message, e.toString(), e);
+            inferenceService.failBatchIfActive(taskId, batchId, "处理推理批次失败");
         }
     }
 
@@ -112,20 +122,19 @@ public class InferenceWorker {
             if (!"queued".equals(row.status())) {
                 continue;
             }
-            boolean ok = runOne(row, task);
+            if (!inferences.markRunning(row.id())) return;
+            boolean ok = runOne(row);
             if (!ok) {
-                markTaskFailed(taskId);
+                inferenceService.failBatchIfActive(taskId, batchId, "本批影像未全部完成");
                 return;
             }
         }
-        int version = inferenceService.commitResults(task, batchId, "AI 推理");
-        log.info("批次 {} 完成，写入版本 v{}", batchId, version);
+        Integer version = inferenceService.commitResults(taskId, batchId, "AI 推理");
+        if (version != null) log.info("批次 {} 完成，写入版本 v{}", batchId, version);
     }
 
     /** 单张影像：订阅进度 → POST /infer → 等终态。返回是否成功。 */
-    private boolean runOne(InferenceRow row, TaskRow task) throws Exception {
-        inferences.markRunning(row.id());
-
+    private boolean runOne(InferenceRow row) {
         String channel = InferenceService.PROGRESS_CHANNEL + row.id();
         RedisConnection connection = connections.getConnection();
         Thread subscriber = new Thread(() -> {
@@ -167,6 +176,8 @@ public class InferenceWorker {
                 inferences.markFailed(row.id(), "inference 返回 " + response.statusCode() + ": " + response.body());
                 return false;
             }
+            // 进度消息在 HTTP 请求返回后仍会到达，终态前保持订阅。
+            return waitForResult(row);
         } catch (Exception e) {
             inferences.markFailed(row.id(), "调用推理服务失败：" + e.getMessage());
             return false;
@@ -178,7 +189,9 @@ public class InferenceWorker {
             }
         }
 
-        // 等回调把状态改成 succeeded / failed / cancelled
+    }
+
+    private boolean waitForResult(InferenceRow row) throws InterruptedException {
         OffsetDateTime deadline = OffsetDateTime.now().plusSeconds(props.getInferTimeoutSeconds());
         while (OffsetDateTime.now().isBefore(deadline)) {
             InferenceRow latest = inferences.findById(row.id()).orElseThrow();
@@ -203,7 +216,4 @@ public class InferenceWorker {
                 .orElseThrow(() -> ApiException.internalError());
     }
 
-    private void markTaskFailed(UUID taskId) {
-        tasks.updateStatus(taskId, "failed");
-    }
 }

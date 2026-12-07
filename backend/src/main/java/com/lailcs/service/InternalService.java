@@ -43,12 +43,13 @@ public class InternalService {
         this.json = json;
     }
 
+    @org.springframework.transaction.annotation.Transactional
     public CallbackResult onDone(UUID inferenceId, JsonNode body) {
-        InferenceRow row = inferences.findById(inferenceId).orElseThrow(() -> ApiException.notFound("推理记录"));
+        InferenceRow row = inferences.findByIdForUpdate(inferenceId).orElseThrow(() -> ApiException.notFound("推理记录"));
         String status = body.path("status").asText("succeeded");
 
-        if ("cancelled".equals(row.status())) {
-            log.info("推理 {} 已取消，丢弃回调", inferenceId);
+        if (!"queued".equals(row.status()) && !"running".equals(row.status())) {
+            log.info("推理 {} 已结束于 {}，忽略迟到的回调", inferenceId, row.status());
             return new CallbackResult("ignored");
         }
         if ("failed".equals(status)) {

@@ -79,7 +79,7 @@ export function SurveyVersionPanel({ task }: { task: Task }) {
       <h2 className="font-semibold">恢复基准版本</h2>
       {confirm ? <form className="space-y-2" onSubmit={(e) => { e.preventDefault(); if (reason.trim()) restore.mutate({...confirm,reason:reason.trim()}); }}>
         <p className="text-sm">将 v{confirm.target} 的全部图斑复制成 v{confirm.base + 1}，已有版本均可继续查阅。</p>
-        <label className="block text-sm">恢复原因<input className="ml-2 w-64 max-w-full rounded border p-2" value={reason} maxLength={500} required onChange={(e) => setReason(e.target.value)}/></label>
+        <label className="block text-sm">恢复原因<input className="ml-2 w-64 max-w-full rounded border p-2" value={reason} maxLength={200} required onChange={(e) => setReason(e.target.value)}/></label>
         <div className="flex gap-2"><button className={mainButton} disabled={!reason.trim() || restore.isPending || confirm.base !== task.current_version}>确认恢复</button>
         <button type="button" className={toolButton} disabled={restore.isPending} onClick={() => {setConfirm(null); restore.reset();}}>取消</button></div>
         {confirm.base !== task.current_version && <p role="alert">工作版本已变化，请取消并重新核对。</p>}

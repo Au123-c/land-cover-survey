@@ -158,7 +158,9 @@ export function AreaStatsPage() {
       return { totalPolygons: 0, dominantItem: null as Stats['items'][number] | null };
     }
     const totalPolygons = activeStats.items.reduce((acc, item) => acc + item.polygon_count, 0);
-    const dominantItem = [...activeStats.items].sort((a, b) => b.area_m2 - a.area_m2)[0] ?? null;
+    const dominantItem = activeStats.total_area_m2 > 0
+      ? [...activeStats.items].sort((a, b) => b.area_m2 - a.area_m2)[0] ?? null
+      : null;
     return { totalPolygons, dominantItem };
   }, [activeStats]);
 
@@ -221,7 +223,7 @@ export function AreaStatsPage() {
             type: 'bar',
             barMaxWidth: 34,
             data: items.map((i) => ({
-              value: unit === 'mu' ? Number(i.area_mu.toFixed(2)) : Number(i.area_m2.toFixed(1)),
+              value: unit === 'mu' ? i.area_mu : i.area_m2,
               itemStyle: {
                 color: LAND_COVER_MAP[i.class_id].color,
                 borderRadius: [3, 3, 0, 0],
@@ -286,7 +288,7 @@ export function AreaStatsPage() {
             },
             data: nonZero.map((i) => ({
               name: classLabel(i.class_id),
-              value: unit === 'mu' ? Number(i.area_mu.toFixed(2)) : Number(i.area_m2.toFixed(1)),
+              value: i.area_m2,
               classId: i.class_id,
               areaMu: i.area_mu,
               areaM2: i.area_m2,
@@ -427,7 +429,7 @@ export function AreaStatsPage() {
       summaryMetrics.totalPolygons,
       activeStats.total_area_mu.toFixed(4),
       activeStats.total_area_m2.toFixed(2),
-      '100.00',
+      activeStats.total_area_m2 > 0 ? '100.00' : '0.00',
     ]);
     const csv =
       '\uFEFF' +
@@ -899,7 +901,7 @@ export function AreaStatsPage() {
                           {formatAreaM2(activeStats.total_area_m2)}
                         </td>
                         <td className="px-4 py-2.5 font-mono text-[11.5px] tabular-nums">
-                          100.0%
+                          {formatPercent(activeStats.total_area_m2 > 0 ? 1 : 0)}
                         </td>
                       </tr>
                     </tfoot>
