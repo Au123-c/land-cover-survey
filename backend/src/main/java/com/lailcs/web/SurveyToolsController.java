@@ -45,7 +45,7 @@ public class SurveyToolsController {
     @PostMapping("/manual")
     @Transactional
     public TaskOut startManual(@CurrentUser AuthPrincipal principal, @PathVariable UUID taskId) {
-        var task = tasks.getForOwnerAction(principal, taskId, true);
+        var task = tasks.getForParticipantAction(principal, taskId);
         if (!principal.isSurveyor()) throw ApiException.forbidden("请由任务调查员开始人工绘图");
         TaskState.ensureAction(task, "start_manual");
         if (images.listByTask(taskId).isEmpty() || task.currentVersion() != 0) {
@@ -66,7 +66,7 @@ public class SurveyToolsController {
     @Transactional
     public Boundary save(@CurrentUser AuthPrincipal principal, @PathVariable UUID taskId,
                          @Valid @RequestBody SaveBoundary input) {
-        var task = tasks.getForOwnerAction(principal, taskId, true);
+        var task = tasks.getForParticipantAction(principal, taskId);
         if (!principal.isSurveyor()) throw ApiException.forbidden("请由任务调查员保存范围");
         if (TaskState.DONE.equals(task.status()) || TaskState.INFERRING.equals(task.status())) {
             throw ApiException.stateInvalid(task.status());

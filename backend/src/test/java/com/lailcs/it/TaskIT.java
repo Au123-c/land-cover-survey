@@ -115,10 +115,14 @@ class TaskIT extends IntegrationTestBase {
         JsonNode hangzhou = parse(get("/api/v1/tasks?keyword=杭州", token).getBody());
         assertEquals(2, hangzhou.path("total").asInt());
         String id = createTask(token, "沿河调查");
-        patch("/api/v1/tasks/" + id, Map.of("description", "冬季复测", "assignee", "王明远"), token);
-        for (String term : List.of("冬季", "王明远")) {
-            assertEquals(id, parse(get("/api/v1/tasks?keyword=" + term, token).getBody())
-                    .path("items").get(0).path("id").asText());
+        var saved = patch("/api/v1/tasks/" + id, Map.of("description", "冬季复测", "assignee", SURVEYOR), token);
+        assertEquals(200, saved.getStatusCode().value(), saved.getBody());
+        for (String term : List.of("冬季", SURVEYOR)) {
+            var search = get("/api/v1/tasks?keyword=" + term, token);
+            assertEquals(200, search.getStatusCode().value(), search.getBody());
+            JsonNode items = parse(search.getBody()).path("items");
+            assertEquals(1, items.size(), term);
+            assertEquals(id, items.get(0).path("id").asText());
         }
     }
 
@@ -140,11 +144,11 @@ class TaskIT extends IntegrationTestBase {
         String token = login(ADMIN, ADMIN_PWD);
         String taskId = createTask(token, "旧名字");
         ResponseEntity<String> resp = patch("/api/v1/tasks/" + taskId,
-                Map.of("name", "新名字", "description", "改过了", "assignee", "张三", "status", "done"), token);
+                Map.of("name", "新名字", "description", "改过了", "assignee", SURVEYOR, "status", "done"), token);
         assertEquals(200, resp.getStatusCode().value(), resp.getBody());
         JsonNode body = parse(resp.getBody());
         assertEquals("新名字", body.path("name").asText());
-        assertEquals("张三", body.path("assignee").asText());
+        assertEquals(SURVEYOR, body.path("assignee").asText());
         assertEquals("pending", body.path("status").asText(), "status 不能被 PATCH 改");
     }
 

@@ -22,6 +22,7 @@ export interface MapCommandHandle {
   zoomOut: () => void;
   fitTaskBounds: () => void;
   focusPolygon: (feature: PolygonFeature) => void;
+  focusPoint: (lng: number, lat: number, zoom?: number) => void;
   cancelActiveDraw: () => void;
 }
 
@@ -267,6 +268,9 @@ function GeomanVectorController({
         if (layer) {
           map.fitBounds(layer.getBounds(), { padding: [80, 80], maxZoom: 17 });
         }
+      },
+      focusPoint: (lng: number, lat: number, zoom = 18) => {
+        map.setView([lat, lng], zoom);
       },
       cancelActiveDraw: () => {
         if (map.pm?.globalDrawModeEnabled()) {

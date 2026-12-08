@@ -14,6 +14,9 @@ import org.springframework.util.MultiValueMap;
 
 import java.nio.charset.StandardCharsets;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -116,7 +119,11 @@ class UploadIT extends IntegrationTestBase {
         String imageId = uploadTif(token, taskId).path("uploaded").get(0).path("id").asText();
         assertEquals("uploading", taskOf(token, taskId).path("status").asText());
 
+        Path source = Path.of(jdbc.queryForObject("SELECT file_path FROM images WHERE id = ?::uuid",
+                String.class, imageId));
+        assertTrue(Files.isRegularFile(source), "上传后的源影像应实际存在");
         assertEquals(204, delete("/api/v1/images/" + imageId, token).getStatusCode().value());
+        assertFalse(Files.exists(source), "删除影像应释放 Windows 文件句柄并删除源影像");
         JsonNode task = taskOf(token, taskId);
         assertEquals("pending", task.path("status").asText(), "删光影像要能重新上传");
         assertEquals(0, task.path("image_count").asInt());

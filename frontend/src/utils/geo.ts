@@ -2,6 +2,12 @@ import type { LatLngBoundsExpression, LatLngExpression } from 'leaflet';
 import type { MultiPolygon, Polygon, Position } from 'geojson';
 import type { BBox, ClassId, PolygonFeature } from '../types/api';
 
+export function formatImageResolution(meters: number | null): string {
+  if (meters == null || !Number.isFinite(meters) || meters <= 0) return '—';
+  const value = meters < 0.001 ? '<0.001' : meters.toLocaleString('zh-CN', { maximumFractionDigits: 3 });
+  return `${value} m/px`;
+}
+
 /**
  * 坐标转换层：存储和接口一律采用 EPSG:4326 [lng, lat]；
  * 仅在地图渲染/编辑边界转换为 Leaflet [lat, lng]。

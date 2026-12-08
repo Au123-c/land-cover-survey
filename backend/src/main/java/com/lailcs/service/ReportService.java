@@ -19,8 +19,10 @@ import com.lowagie.text.PageSize;
 import com.lowagie.text.Paragraph;
 import com.lowagie.text.Phrase;
 import com.lowagie.text.pdf.BaseFont;
+import com.lowagie.text.pdf.ColumnText;
 import com.lowagie.text.pdf.PdfPCell;
 import com.lowagie.text.pdf.PdfPTable;
+import com.lowagie.text.pdf.PdfPageEventHelper;
 import com.lowagie.text.pdf.PdfWriter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -35,6 +37,7 @@ import java.nio.file.Path;
 import java.time.format.DateTimeFormatter;
 import java.time.Duration;
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
 
 /**
@@ -77,7 +80,7 @@ public class ReportService {
         node.put("status", "pending");
         node.put("created_at", java.time.OffsetDateTime.now().toString());
         store(reportId, node);
-        // 同步生成：报告只有一页表格，几毫秒完成，省掉一个 worker 队列
+        // 同步生成报告，下载时复用同一份 PDF。
         try {
             Path file = path(reportId);
             Files.createDirectories(file.getParent());
@@ -127,17 +130,32 @@ public class ReportService {
 
     @Transactional(readOnly = true)
     public void buildPdf(TaskRow task, int version, Path out, String mapSnapshot) throws Exception {
+        try (var stream = new FileOutputStream(out.toFile())) {
+            writePdf(task, version, stream, mapSnapshot);
+        }
+    }
+
+    void writePdf(TaskRow task, int version, java.io.OutputStream out, String mapSnapshot) throws Exception {
         Font title = font(18, Font.BOLD);
         Font body = font(11, Font.NORMAL);
         Font head = font(11, Font.BOLD);
 
         Document doc = new Document(PageSize.A4, 48, 48, 54, 48);
-        PdfWriter.getInstance(doc, new FileOutputStream(out.toFile()));
+        PdfWriter writer = PdfWriter.getInstance(doc, out);
+        Font footer = font(9, Font.NORMAL);
+        writer.setPageEvent(new PdfPageEventHelper() {
+            @Override
+            public void onEndPage(PdfWriter pageWriter, Document page) {
+                ColumnText.showTextAligned(pageWriter.getDirectContent(), Element.ALIGN_CENTER,
+                        new Phrase("第 " + pageWriter.getPageNumber() + " 页", footer),
+                        page.getPageSize().getWidth() / 2, page.bottomMargin() / 2, 0);
+            }
+        });
         doc.open();
         Paragraph p = new Paragraph("地表覆盖调查报告", title);
         p.setAlignment(Element.ALIGN_CENTER);
+        p.setSpacingAfter(12);
         doc.add(p);
-        doc.add(new Paragraph(" ", body));
 
         PdfPTable info = new PdfPTable(new float[]{1.2f, 2.8f});
         info.setWidthPercentage(100);
@@ -158,47 +176,61 @@ public class ReportService {
         if (snapshot != null) {
             try {
                 com.lowagie.text.Image img = com.lowagie.text.Image.getInstance(snapshot);
-                img.scaleToFit(500, 320);
+                img.scaleToFit(doc.right() - doc.left(), 210);
                 img.setAlignment(Element.ALIGN_CENTER);
-                doc.add(new Paragraph("调查区域示意图", head));
+                Paragraph mapCaption = new Paragraph(16, "调查区域示意图", head);
+                mapCaption.setSpacingBefore(10);
+                mapCaption.setSpacingAfter(6);
+                doc.add(mapCaption);
                 doc.add(img);
-                doc.add(new Paragraph(" ", body));
             } catch (Exception e) {
                 log.warn("地图截图解析失败，忽略该图: {}", e.toString());
             }
         }
 
         List<ImageRow> imgs = images.listByTask(task.id());
-        doc.add(new Paragraph("影像清单（" + imgs.size() + " 张）", head));
-        PdfPTable imageTable = new PdfPTable(new float[]{2.4f, 1.2f, 1.2f, 1.2f});
+        PdfPTable imageTable = new PdfPTable(new float[]{2.6f, 1.1f, 1.25f, 1.05f});
         imageTable.setWidthPercentage(100);
-        for (String h : new String[]{"文件名", "尺寸", "坐标系", "分辨率"}) {
+        imageTable.setSpacingBefore(12);
+        imageTable.addCell(sectionHeading(4, new Paragraph(16, "影像清单（" + imgs.size() + " 张）", head)));
+        for (String h : new String[]{"文件名", "尺寸", "坐标系", "分辨率 m/px"}) {
             imageTable.addCell(cell(h, head));
+        }
+        imageTable.setHeaderRows(2);
+        if (imgs.isEmpty()) {
+            PdfPCell empty = cell("暂无影像", body);
+            empty.setColspan(4);
+            imageTable.addCell(empty);
         }
         for (ImageRow img : imgs) {
             imageTable.addCell(cell(img.filename(), body));
             imageTable.addCell(cell(img.width() + "×" + img.height(), body));
             imageTable.addCell(cell(img.crs(), body));
-            imageTable.addCell(cell(String.valueOf(img.resolutionM()), body));
+            Double resolution = ImageResolution.metersPerPixel(img);
+            imageTable.addCell(cell(resolution == null ? "-"
+                    : String.format(Locale.ROOT, resolution < .001 ? "%.2e" : "%.3f", resolution), body));
         }
         doc.add(imageTable);
-        doc.add(new Paragraph(" ", body));
 
         List<StatsRow> rows = stats.recalc(task.id(), version, null, null);
         double total = rows.stream().mapToDouble(StatsRow::areaM2).sum();
-        doc.add(new Paragraph("分类图斑面积（合计 " + String.format("%.2f", total) + " m²）", head));
-        doc.add(new Paragraph("占比按各类图斑面积之和计算。调查边界内的覆盖率请查看范围质检。", body));
         PdfPTable statTable = new PdfPTable(new float[]{1.1f, 1.9f, 1.5f, 1.3f, 1.0f});
         statTable.setWidthPercentage(100);
+        statTable.setSpacingBefore(12);
+        statTable.setKeepTogether(true);
+        statTable.addCell(sectionHeading(5,
+                new Paragraph(16, "分类图斑面积（合计 " + String.format(Locale.ROOT, "%.2f", total) + " m²）", head),
+                new Paragraph(16, "占比按各类图斑面积之和计算。调查边界内的覆盖率请查看范围质检。", body)));
         for (String h : new String[]{"class_id", "类别", "面积 m²", "面积 亩", "占比"}) {
             statTable.addCell(cell(h, head));
         }
+        statTable.setHeaderRows(2);
         for (StatsRow row : rows) {
             statTable.addCell(cell(String.valueOf(row.classId()), body));
             statTable.addCell(cell(Classes.cnName(row.classId()), body));
-            statTable.addCell(cell(String.format("%.2f", row.areaM2()), body));
-            statTable.addCell(cell(String.format("%.2f", row.areaMu()), body));
-            statTable.addCell(cell(total <= 0 ? "0%" : String.format("%.1f%%", row.areaM2() / total * 100), body));
+            statTable.addCell(cell(String.format(Locale.ROOT, "%.2f", row.areaM2()), body));
+            statTable.addCell(cell(String.format(Locale.ROOT, "%.2f", row.areaMu()), body));
+            statTable.addCell(cell(total <= 0 ? "0%" : String.format(Locale.ROOT, "%.1f%%", row.areaM2() / total * 100), body));
         }
         doc.add(statTable);
         doc.close();
@@ -227,6 +259,16 @@ public class ReportService {
     private void addRow(PdfPTable table, String key, String value, Font head, Font body) {
         table.addCell(cell(key, head));
         table.addCell(cell(value == null ? "-" : value, body));
+    }
+
+    private PdfPCell sectionHeading(int columns, Paragraph... paragraphs) {
+        PdfPCell cell = new PdfPCell();
+        cell.setColspan(columns);
+        cell.setBorder(PdfPCell.NO_BORDER);
+        cell.setPadding(0);
+        cell.setPaddingBottom(6);
+        for (Paragraph paragraph : paragraphs) cell.addElement(paragraph);
+        return cell;
     }
 
     private PdfPCell cell(String text, Font font) {

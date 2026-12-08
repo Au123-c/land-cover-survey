@@ -121,6 +121,8 @@ export interface TaskListParams {
   keyword?: string;
   mine?: boolean;
   sort?: 'created_at_desc' | 'deadline_asc';
+  /** [扩展] 只看分配给我的任务 */
+  assigned?: boolean;
 }
 
 export interface ImageItem {
@@ -131,7 +133,7 @@ export interface ImageItem {
   width: number;
   height: number;
   crs: string;
-  resolution_m: number;
+  resolution_m: number | null;
   bbox: BBox;
   patches_count: number;
   captured_at: ISODateTime | null;
@@ -163,6 +165,23 @@ export interface StartInferenceResponse {
   task_id: UUID;
   inference_ids: UUID[];
   patches_total: number;
+}
+
+export interface InferenceModelOption {
+  id: string;
+  name: string;
+  available: boolean;
+  reference_url?: string;
+}
+
+export interface InferenceModel {
+  status: 'ok';
+  model_variant: 'hrnet' | 'pixel' | 'mock';
+  model_loaded: boolean;
+  model: string;
+  reference_url?: string;
+  default_model_id?: string;
+  models?: InferenceModelOption[];
 }
 
 export interface Progress {
@@ -274,4 +293,45 @@ export interface Report {
   download_url: string | null;
   error: string | null;
   created_at: ISODateTime;
+}
+
+/** [扩展] 站内通知（契约 §4.9） */
+export type NotificationType = 'assign' | 'approve' | 'reject';
+
+export interface NotificationItem {
+  id: UUID;
+  task_id: UUID | null;
+  type: NotificationType;
+  message: string;
+  read: boolean;
+  created_at: ISODateTime;
+}
+
+export interface NotificationPayload {
+  unread: number;
+  items: NotificationItem[];
+}
+
+/** [扩展] 图斑级审核问题（契约 §4.10） */
+export type ReviewIssueCategory = 'wrong_class' | 'boundary' | 'missing' | 'extra' | 'other';
+export type ReviewIssueStatus = 'open' | 'fixed' | 'resolved' | 'cancelled';
+
+export interface ReviewIssue {
+  id: UUID;
+  task_id: UUID;
+  feature_id: UUID | null;
+  point: [number, number];
+  version: number;
+  category: ReviewIssueCategory;
+  comment: string;
+  status: ReviewIssueStatus;
+  blocking: boolean;
+  fix_note: string | null;
+  fixed_version: number | null;
+  raised_by: UserBrief;
+  raised_at: ISODateTime;
+  fixed_by: UserBrief | null;
+  fixed_at: ISODateTime | null;
+  resolved_by: UserBrief | null;
+  resolved_at: ISODateTime | null;
 }

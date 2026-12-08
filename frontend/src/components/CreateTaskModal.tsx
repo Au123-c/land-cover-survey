@@ -1,7 +1,7 @@
 import { useState, useEffect, type FormEvent } from 'react';
 import { X } from 'lucide-react';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { tasksApi } from '../api/endpoints';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { tasksApi, usersApi } from '../api/endpoints';
 import { ApiError, type Task } from '../types/api';
 import { useToastStore } from '../stores/toastStore';
 
@@ -20,6 +20,13 @@ export function CreateTaskModal({ open, onClose, onCreated }: CreateTaskModalPro
   const [assignee, setAssignee] = useState('');
   const [deadline, setDeadline] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // [扩展] 责任人从系统活跃用户里选（后端按 username 校验）
+  const pickableQuery = useQuery({
+    queryKey: ['users-pickable'],
+    queryFn: () => usersApi.pickable(),
+    enabled: open,
+  });
 
   useEffect(() => {
     if (open) {
@@ -132,15 +139,19 @@ export function CreateTaskModal({ open, onClose, onCreated }: CreateTaskModalPro
               <label htmlFor="task-assignee" className="block text-xs font-medium text-[#3F3F46] mb-1.5">
                 责任人
               </label>
-              <input
+              <select
                 id="task-assignee"
-                type="text"
                 value={assignee}
-                maxLength={40}
                 onChange={(e) => setAssignee(e.target.value)}
-                placeholder="例如：王明远"
-                className="w-full h-9 px-3 text-[13px] leading-normal bg-white border border-[#D0D5DD] rounded focus:outline-none focus:border-[#1B4965] focus:ring-2 focus:ring-[#1B4965]/15"
-              />
+                className="w-full h-9 px-2.5 text-[13px] leading-normal bg-white border border-[#D0D5DD] rounded focus:outline-none focus:border-[#1B4965] focus:ring-2 focus:ring-[#1B4965]/15 cursor-pointer"
+              >
+                <option value="">不分配</option>
+                {(pickableQuery.data ?? []).map((u) => (
+                  <option key={u.id} value={u.username}>
+                    {u.username}
+                  </option>
+                ))}
+              </select>
             </div>
 
             <div>

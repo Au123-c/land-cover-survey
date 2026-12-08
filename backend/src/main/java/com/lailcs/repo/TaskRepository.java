@@ -64,11 +64,11 @@ public class TaskRepository {
                 .stream().findFirst();
     }
 
-    /** 列表过滤：ownerId / statuses / keyword 都可空；sort 只有 created_at_desc 与 deadline_asc。 */
-    public List<TaskRow> list(UUID ownerId, List<String> statuses, String keyword, String sort,
-                              int offset, int limit) {
+    /** 列表过滤：ownerId / statuses / keyword / assignee 都可空；sort 只有 created_at_desc 与 deadline_asc。 */
+    public List<TaskRow> list(UUID ownerId, List<String> statuses, String keyword, String assignee,
+                              String sort, int offset, int limit) {
         List<Object> args = new ArrayList<>();
-        String where = buildWhere(ownerId, statuses, keyword, args);
+        String where = buildWhere(ownerId, statuses, keyword, assignee, args);
         String order = "deadline_asc".equals(sort)
                 ? "ORDER BY deadline ASC NULLS LAST, created_at DESC"
                 : "ORDER BY created_at DESC";
@@ -78,14 +78,15 @@ public class TaskRepository {
                 MAP, args.toArray());
     }
 
-    public long count(UUID ownerId, List<String> statuses, String keyword) {
+    public long count(UUID ownerId, List<String> statuses, String keyword, String assignee) {
         List<Object> args = new ArrayList<>();
-        String where = buildWhere(ownerId, statuses, keyword, args);
+        String where = buildWhere(ownerId, statuses, keyword, assignee, args);
         Long n = jdbc.queryForObject("SELECT count(*) FROM tasks " + where, Long.class, args.toArray());
         return n == null ? 0 : n;
     }
 
-    private String buildWhere(UUID ownerId, List<String> statuses, String keyword, List<Object> args) {
+    private String buildWhere(UUID ownerId, List<String> statuses, String keyword, String assignee,
+                              List<Object> args) {
         StringBuilder sb = new StringBuilder("WHERE 1 = 1");
         if (ownerId != null) {
             sb.append(" AND owner_id = ?::uuid");
@@ -99,6 +100,10 @@ public class TaskRepository {
             sb.append(" AND (name ILIKE ? OR description ILIKE ? OR assignee ILIKE ?)");
             String pattern = "%" + keyword.trim() + "%";
             args.addAll(List.of(pattern, pattern, pattern));
+        }
+        if (assignee != null) {
+            sb.append(" AND assignee = ?");
+            args.add(assignee);
         }
         return sb.toString();
     }

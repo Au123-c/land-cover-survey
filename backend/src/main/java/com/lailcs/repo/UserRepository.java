@@ -59,6 +59,11 @@ public class UserRepository {
         return jdbc.query("SELECT * FROM users ORDER BY created_at DESC OFFSET ? LIMIT ?", MAP, offset, limit);
     }
 
+    /** [扩展] 任务分配下拉用：活跃用户按用户名排序。 */
+    public List<UserRow> activeUsers() {
+        return jdbc.query("SELECT * FROM users WHERE is_active ORDER BY username", MAP);
+    }
+
     public long count() {
         Long n = jdbc.queryForObject("SELECT count(*) FROM users", Long.class);
         return n == null ? 0 : n;

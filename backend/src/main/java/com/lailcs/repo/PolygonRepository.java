@@ -29,6 +29,8 @@ public class PolygonRepository {
     public record CommitResult(int version, List<UUID> affectedIds) {
     }
 
+    public record ImportCheck(int number, boolean intersectsImagery, boolean duplicate) {}
+
     private static final RowMapper<FeatureRow> MAP = (rs, i) -> new FeatureRow(
             rs.getObject("feature_id", UUID.class),
             rs.getInt("class_id"),
@@ -100,6 +102,25 @@ public class PolygonRepository {
                 "SELECT task_id FROM polygons WHERE feature_id = ? AND valid_to IS NULL LIMIT 1",
                 UUID.class, featureId);
         return ids.stream().findFirst();
+    }
+
+    /** 批量核对与影像相交的面积，以及与当前成果或文件内前序要素完全相同的几何。 */
+    public List<ImportCheck> checkImport(UUID taskId, String operations) {
+        return jdbc.query("""
+                WITH candidates AS MATERIALIZED (
+                    SELECT ordinal, ST_Force2D(ST_GeomFromGeoJSON(op->'geometry')) AS geom
+                    FROM jsonb_array_elements(?::jsonb) WITH ORDINALITY AS features(op, ordinal)
+                )
+                SELECT c.ordinal,
+                    EXISTS (SELECT 1 FROM images i WHERE i.task_id = ?
+                        AND i.bbox && c.geom AND ST_Relate(i.bbox, c.geom, '2********')),
+                    EXISTS (SELECT 1 FROM polygons p WHERE p.task_id = ? AND p.valid_to IS NULL
+                        AND p.geometry && c.geom AND ST_Equals(p.geometry, c.geom))
+                    OR EXISTS (SELECT 1 FROM candidates before WHERE before.ordinal < c.ordinal
+                        AND before.geom && c.geom AND ST_Equals(before.geom, c.geom))
+                FROM candidates c ORDER BY c.ordinal
+                """, (rs, row) -> new ImportCheck(rs.getInt(1), rs.getBoolean(2), rs.getBoolean(3)),
+                operations, taskId, taskId);
     }
 
     /**

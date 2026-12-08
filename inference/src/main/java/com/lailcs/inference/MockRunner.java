@@ -3,10 +3,7 @@ package com.lailcs.inference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import org.geotools.coverage.grid.GridCoverage2D;
-import org.geotools.gce.geotiff.GeoTiffReader;
 import org.geotools.geojson.geom.GeometryJSON;
-import org.geotools.referencing.CRS;
 import org.locationtech.jts.geom.Envelope;
 import org.locationtech.jts.geom.Geometry;
 import org.locationtech.jts.geom.GeometryFactory;
@@ -84,7 +81,7 @@ public class MockRunner {
                 callback(request.callbackUrl(), "failed", "影像不存在：" + request.imagePath(), started, null);
                 return;
             }
-            Meta meta = readMeta(file);
+            ImageMeta meta = readMeta(file);
             int total = meta.patchesTotal();
             ArrayNode features = json.createArrayNode();
             Random random = new Random();
@@ -193,34 +190,7 @@ public class MockRunner {
     }
 
     /** 读 GeoTIFF 的空间范围与切片数（真模型会用它做滑窗，mock 只用来说明 patches_total）。 */
-    public Meta readMeta(File file) throws Exception {
-        GeoTiffReader reader = null;
-        try {
-            reader = new GeoTiffReader(file);
-            GridCoverage2D coverage = reader.read(null);
-            var env = coverage.getEnvelope2D();
-            var crs = coverage.getCoordinateReferenceSystem();
-            int width = coverage.getRenderedImage().getWidth();
-            int height = coverage.getRenderedImage().getHeight();
-
-            var wgs84 = CRS.decode("EPSG:4326", true);
-            var transform = CRS.findMathTransform(crs, wgs84, true);
-            var env4326 = org.geotools.geometry.jts.JTS.transform(env, transform);
-
-            int px = (int) Math.ceil(width / (double) PATCH_SIZE);
-            int py = (int) Math.ceil(height / (double) PATCH_SIZE);
-            return new Meta(env4326.getMinX(), env4326.getMinY(), env4326.getMaxX(), env4326.getMaxY(),
-                    px, py);
-        } finally {
-            if (reader != null) {
-                reader.dispose();
-            }
-        }
-    }
-
-    public record Meta(double minLon, double minLat, double maxLon, double maxLat, int patchesX, int patchesY) {
-        public int patchesTotal() {
-            return patchesX * patchesY;
-        }
+    public ImageMeta readMeta(File file) throws Exception {
+        return ImageReaders.readMeta(file);
     }
 }

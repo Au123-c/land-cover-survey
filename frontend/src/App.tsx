@@ -12,6 +12,12 @@ import { ReviewWorkspacePage } from './pages/ReviewWorkspacePage';
 import { AreaStatsPage } from './pages/AreaStatsPage';
 import { TaskPipelinePage } from './pages/TaskPipelinePage';
 import { SurveyWorkspacePage } from './pages/SurveyWorkspacePage';
+import { SurveyChangePage } from './pages/SurveyChangePage';
+import { BuildingExtractionPage } from './pages/BuildingExtractionPage';
+import { FieldChecksPage } from './pages/FieldChecksPage';
+import { FieldDispatchBoardPage } from './pages/FieldDispatchBoardPage';
+import { OperationsOverviewPage } from './pages/OperationsOverviewPage';
+import { DeliveryCenterPage } from './pages/DeliveryCenterPage';
 import { AdminArchivePage } from './pages/AdminArchivePage';
 import { AdminSettingsPage } from './pages/AdminSettingsPage';
 import { PhaseTwoPlaceholderPage } from './pages/PhaseTwoPlaceholderPage';
@@ -171,6 +177,13 @@ export default function App() {
           />
           <Route path="/tasks/:id/edit" element={<MapEditRouteGuard />} />
           <Route path="/tasks/:id/quality" element={<RequireAuth><AppShell><SurveyWorkspacePage tool="quality" /></AppShell></RequireAuth>} />
+          <Route path="/tasks/:id/delivery" element={<RequireAuth><AppShell><SurveyWorkspacePage tool="delivery" /></AppShell></RequireAuth>} />
+          <Route path="/changes" element={<RequireAuth><AppShell><SurveyChangePage /></AppShell></RequireAuth>} />
+          <Route path="/buildings" element={<RequireAuth><AppShell><BuildingExtractionPage /></AppShell></RequireAuth>} />
+          <Route path="/field-checks" element={<RequireAuth><AppShell><FieldChecksPage /></AppShell></RequireAuth>} />
+          <Route path="/field-dispatch" element={<RequireAuth><AppShell><FieldDispatchBoardPage /></AppShell></RequireAuth>} />
+          <Route path="/deliveries" element={<RequireAuth><AppShell><DeliveryCenterPage /></AppShell></RequireAuth>} />
+          <Route path="/operations" element={<RequireAuth><AppShell><OperationsOverviewPage /></AppShell></RequireAuth>} />
 
           {/* Batch Aerial Imagery Upload & Model Inference Pipeline */}
           <Route

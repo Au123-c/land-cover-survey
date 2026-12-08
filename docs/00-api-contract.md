@@ -400,7 +400,7 @@ P2 之前可以不做，前端遇到 401 直接跳登录页。
 
 #### 6. `GET /tasks` — 任务列表（P0）
 
-Query：`page`、`page_size`、`status`（可多选，逗号分隔）、`keyword`（按名称模糊搜索）、`mine=true`（只看自己的）、`sort`（`created_at_desc` 默认 / `deadline_asc`）
+Query：`page`、`page_size`、`status`（可多选，逗号分隔）、`keyword`（按名称模糊搜索）、`mine=true`（只看自己的）、`sort`（`created_at_desc` 默认 / `deadline_asc`）、`assigned=true`（[扩展] 只看分配给我的，见 §4.9）
 
 响应 200：分页对象，`items: Task[]`
 
@@ -681,6 +681,90 @@ Query：`page`、`page_size`、`keyword`、`role`。响应：分页对象，`ite
 
 > P9 页面上的"模型上传、日志查看"**本轮不做**，页面上显示"即将上线"即可。
 
+### 4.9 站内通知与任务分配 [扩展]
+
+任务分配与审核结论通过站内通知送达用户：建任务/改任务时填写 `assignee` 后，
+被分配人实时收到通知；审核通过/驳回时任务创建者收到通知。
+
+- `assignee` 必须是**系统内活跃用户的 username**（不再是任意文本）。新建/修改时不是系统用户返回 422
+  `VALIDATION_ERROR`，字段错误 `assignee`；空白视为"不分配"。
+- `GET /users/pickable` — 活跃用户列表（所有已登录角色可用，供任务表单下拉），响应 `UserBrief[]`
+- `GET /tasks?assigned=true` — 只看分配给我的任务（按当前登录用户 username 匹配）
+
+#### 33. `GET /notifications` — 我的收件箱
+
+响应 200：`Notification[]`（按时间倒序，最多 50 条）。
+
+```ts
+interface Notification {
+  id: string;           // UUID
+  task_id: string | null;
+  type: 'assign' | 'approve' | 'reject';
+  message: string;      // 中文，前端直接展示
+  read: boolean;
+  created_at: string;   // ISO 8601
+}
+```
+
+#### 34. `POST /notifications/{id}/read` — 标记单条已读
+
+只能操作自己的通知。响应 200 无 body。
+
+#### 35. `POST /notifications/read-all` — 全部已读
+
+响应 200 无 body。
+
+#### 36. `WS /api/v1/ws/notifications?token=…` — 通知实时通道
+
+长连接，服务端每秒查库、变了才推：`{ "unread": number, "items": Notification[] }`（items 为最近 5 条未读）。
+前端断开/异常时退回 30s HTTP 轮询 `GET /notifications`。
+
+### 4.10 图斑级审核问题 [扩展]
+
+审核员在地图上点图斑（或空白处）提问题，调查员定位整改后送复核，审核员确认解决或退回。
+状态机：`open`(待整改) → `fixed`(待复核) → `resolved`(已解决)；`fixed` 可退回 `open`；`open/fixed` 可 `cancelled`。
+**阻断问题（blocking，默认 true）未清零时，`POST /tasks/{id}/review` 的 approve 返回 422**，message 提示未解决问题数。
+
+```ts
+interface ReviewIssue {
+  id: string;
+  task_id: string;
+  feature_id: string | null;   // 锚定图斑（可为空）
+  point: [number, number];     // 定位点
+  version: number;             // 提出问题时任务版本
+  category: 'wrong_class' | 'boundary' | 'missing' | 'extra' | 'other';
+  comment: string;
+  status: 'open' | 'fixed' | 'resolved' | 'cancelled';
+  blocking: boolean;
+  fix_note: string | null;     // 调查员处理说明
+  fixed_version: number | null;
+  raised_by: UserBrief; raised_at: string;
+  fixed_by: UserBrief | null; fixed_at: string | null;
+  resolved_by: UserBrief | null; resolved_at: string | null;
+}
+```
+
+#### 37. `GET /tasks/{taskId}/issues` — 问题列表
+
+Query：`status`（可选，按状态过滤）。响应 200：`ReviewIssue[]`（未解决在前，按提出时间倒序）。
+
+#### 38. `POST /tasks/{taskId}/issues` — 提出问题（reviewer / admin，任务须 reviewing）
+
+请求：`{ "feature_id": "…", "point": [120.1, 30.2], "category": "wrong_class", "comment": "…", "blocking": true }`
+（feature_id 可选，point 必填）。响应 201：`ReviewIssue`。
+
+#### 39. `POST /issues/{issueId}/fix` — 调查员整改完成（owner / reviewer / admin）
+
+请求：`{ "note": "已改为农田" }`。`open → fixed`，记录处理说明与当前版本。响应 200：`ReviewIssue`。
+
+#### 40. `POST /issues/{issueId}/resolve` — 审核员复核（reviewer / admin）
+
+请求：`{ "action": "confirm" | "return" }`。confirm：`fixed → resolved`；return：`fixed → open`。响应 200：`ReviewIssue`。
+
+#### 41. `POST /issues/{issueId}/cancel` — 审核员取消问题（reviewer / admin）
+
+`open/fixed → cancelled`。响应 200：`ReviewIssue`。
+
 ---
 
 ## 5. 内部接口：backend ↔ inference（算法接入点）
@@ -812,3 +896,5 @@ Query：`page`、`page_size`、`keyword`、`role`。响应：分页对象，`ite
 | 版本 | 日期 | 修改人 | 内容 |
 |---|---|---|---|
 | v1.0 | 2026-12-06 | C（前端/算法） | 初稿 |
+| v1.1 | 2026-12-08 | 整合 | [扩展] 新增 §4.9 站内通知：assignee 改为系统用户校验、`GET /users/pickable`、`GET /tasks?assigned=true`、`GET /notifications`、`POST /notifications/{id}/read`、`POST /notifications/read-all`、`WS /api/v1/ws/notifications` |
+| v1.2 | 2026-12-08 | 整合 | [扩展] 新增 §4.10 图斑级审核问题：`GET/POST /tasks/{id}/issues`、`POST /issues/{id}/fix|resolve|cancel`；阻断问题未清零时 approve 返回 422 |

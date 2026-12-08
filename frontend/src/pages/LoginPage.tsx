@@ -16,17 +16,18 @@ import { CartographicCanvas } from '../components/CartographicCanvas';
 import { ThemeLangControls } from '../components/ThemeLangControls';
 
 const EASE_EDITORIAL = [0.22, 1, 0.36, 1] as const;
+const LOGIN_ROLES: readonly Role[] = ['surveyor', 'reviewer', 'admin'];
 
 const ROLE_BRIEF_ZH: Record<Role, string> = {
-  surveyor: '批量导图 · 模型预测 · 卫星图修正 · 提交审核',
-  reviewer: '卫星图质检 · 核查修改记录 · 通过 / 驳回',
-  admin: '终审成品归档 · 责任链溯源 · 账号权限管理',
+  surveyor: '上传航片、运行预测、修正图斑并提交审核',
+  reviewer: '检查图斑和修改记录、通过成果或退回整改',
+  admin: '查看归档成果与交付记录、管理账号权限',
 };
 
 const ROLE_BRIEF_EN: Record<Role, string> = {
-  surveyor: 'Batch imagery · Model inference · Satellite editing',
-  reviewer: 'Satellite QC · Surveyor edit audit · Approve / Reject',
-  admin: 'Final deliverables archive · Custody trail · Accounts',
+  surveyor: 'Upload imagery, run predictions, edit parcels and submit for review',
+  reviewer: 'Check parcels and revisions, then approve or return the results',
+  admin: 'View archived results and delivery records, and manage account access',
 };
 
 export function LoginPage() {
@@ -47,6 +48,7 @@ export function LoginPage() {
       : '/tasks';
 
   const [mode, setMode] = useState<'login' | 'register'>('login');
+  const [roleIntent, setRoleIntent] = useState<Role | null>(null);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState('');
@@ -60,12 +62,23 @@ export function LoginPage() {
 
   const effectiveCanvasClass = hoveredLegendClass ?? lockedClassId;
   const activeLegendIndicator = hoveredLegendClass ?? lockedClassId ?? canvasHoverClass;
+  const roleBrief = lang === 'en' ? ROLE_BRIEF_EN : ROLE_BRIEF_ZH;
 
   const loginMutation = useMutation({
-    mutationFn: (creds: { username: string; password: string }) => authApi.login(creds),
-    onSuccess: (res) => {
+    mutationFn: ({ username, password }: { username: string; password: string; intendedRole?: Role | null }) =>
+      authApi.login({ username, password }),
+    onSuccess: (res, { intendedRole }) => {
       setUser(res.user);
       queryClient.clear();
+      if (intendedRole && intendedRole !== res.user.role) {
+        pushToast(
+          'info',
+          lang === 'en' ? 'Signed in with your assigned role' : '已按账号权限登录',
+          lang === 'en'
+            ? `Your account is assigned the ${roleLabel(res.user.role)} role.`
+            : `当前账号的身份为${roleLabel(res.user.role)}。`,
+        );
+      }
       const target =
         res.user.role === 'admin'
           ? fromPath.startsWith('/archive') || fromPath === '/settings' || fromPath.endsWith('/stats')
@@ -125,7 +138,7 @@ export function LoginPage() {
       return;
     }
     if (mode === 'login') {
-      loginMutation.mutate({ username: username.trim(), password });
+      loginMutation.mutate({ username: username.trim(), password, intendedRole: roleIntent });
     } else {
       registerMutation.mutate();
     }
@@ -136,10 +149,11 @@ export function LoginPage() {
     setErrorMsg(null);
     setUsername(demoUsername);
     setPassword(demoPwd);
-    loginMutation.mutate({ username: demoUsername, password: demoPwd });
+    loginMutation.mutate({ username: demoUsername, password: demoPwd, intendedRole: roleIntent });
   };
 
   const busy = loginMutation.isPending || registerMutation.isPending;
+  const enterWorkspaceLabel = lang === 'en' ? t('enter_workspace') : '进入工作台';
 
   return (
     <div
@@ -384,6 +398,51 @@ export function LoginPage() {
                   </motion.div>
                 )}
 
+                {mode === 'login' ? (
+                  <fieldset aria-describedby="auth-role-hint" className="min-w-0 space-y-2">
+                    <legend className={`pb-2 text-xs font-medium ${isDark ? 'text-slate-300' : 'text-[#52514D]'}`}>
+                      {lang === 'en' ? 'Preview workspaces (optional)' : '工作台预览（可选）'}
+                    </legend>
+                    <div className="flex flex-wrap gap-2">
+                      {LOGIN_ROLES.map((role) => {
+                        const selected = roleIntent === role;
+                        return (
+                          <button
+                            key={role}
+                            type="button"
+                            aria-pressed={selected}
+                            disabled={busy}
+                            onClick={() => setRoleIntent((previous) => previous === role ? null : role)}
+                            className={`min-h-9 flex-1 basis-20 border px-2 py-1 text-xs font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sky-500 disabled:opacity-60 cursor-pointer ${
+                              selected
+                                ? isDark
+                                  ? 'border-sky-400 bg-sky-950 text-sky-200'
+                                  : 'border-[#1B4965] bg-[#EEF5F8] text-[#1B4965]'
+                                : isDark
+                                  ? 'border-slate-700 text-slate-300 hover:border-slate-400'
+                                  : 'border-[#DCDAD4] text-[#52514D] hover:border-[#8C8A83]'
+                            }`}
+                          >
+                            {roleLabel(role)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <p id="auth-role-hint" aria-live="polite" className={`text-xs leading-5 ${isDark ? 'text-slate-400' : 'text-[#666560]'}`}>
+                      {roleIntent && `${roleBrief[roleIntent]}${lang === 'en' ? '. ' : '。'}`}
+                      {lang === 'en'
+                        ? 'Sign-in opens the workspace assigned to your account.'
+                        : '登录后自动进入账号权限对应的工作台。'}
+                    </p>
+                  </fieldset>
+                ) : (
+                  <p className={`text-xs leading-5 ${isDark ? 'text-slate-400' : 'text-[#666560]'}`}>
+                    {lang === 'en'
+                      ? 'Registration creates a surveyor account. An administrator can assign other roles in Accounts.'
+                      : '注册后可进入调查工作台。审核员和管理员权限由管理员在「账号权限」中分配。'}
+                  </p>
+                )}
+
                 <div className="relative">
                   <label
                     htmlFor="auth-username"
@@ -521,7 +580,7 @@ export function LoginPage() {
                         {busy
                           ? t('verifying')
                           : mode === 'login'
-                            ? t('enter_workspace')
+                            ? enterWorkspaceLabel
                             : t('create_account')}
                       </span>
                       <ArrowRight className="w-4 h-4 transition-transform duration-200 group-hover:translate-x-1" />
@@ -595,7 +654,7 @@ export function LoginPage() {
                               )}
                             </div>
                             <div className="text-[11px] text-[#8C8A83] truncate mt-0.5">
-                              {lang === 'en' ? ROLE_BRIEF_EN[u.role] : ROLE_BRIEF_ZH[u.role]}
+                              {roleBrief[u.role]}
                             </div>
                           </div>
                         </div>

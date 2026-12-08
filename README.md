@@ -2,7 +2,7 @@
 
 低空航拍城乡地表覆盖智能调查与编辑系统（LAI-LCS）。调查员上传带坐标的航片，在地图上核对建筑、道路、水体等七类地表覆盖，修改图斑后交给审核员。审核通过的任务进入管理员归档视图，可导出面积表、图表和 GIS 成果。
 
-本仓库整合小组成员的前端、后端、推理服务、数据库脚本和课设文档。前端沿用小组的 AI Studio 作品，后端沿用 TCWJH 仓库的 Java 实现。分割流程参考 DroneSeg，当前跟随仓库启动的是模拟推理服务，生成的图斑用于测试流程。真实调查需要经验证的模型和人工核准。[前端原项目](https://ai.studio/apps/7feef4dc-a1f9-4e29-8cb4-42aad6047268) · [小组后端原仓库](https://github.com/TCWJH/Low-Altitude-Aerial-Survey-and-Smart-Editing-System-for-Urban-and-Rural-Land-Cover) · [DroneSeg 参考项目](https://github.com/fahadsid1770/droneseg)
+本仓库整合小组成员的前端、Java 后端、推理服务、数据库脚本和课设文档。完整模式可在任务中选择 HRNet-W32 或课程复训的 UNetFormer，分别生成七类地表图斑，也可用 HD-Net 提取建筑候选供复核。基础模式使用 `pixel` 色彩和纹理基线。[模型来源、配置与验收](docs/航片模型与建筑提取.md) · [前端原项目](https://ai.studio/apps/7feef4dc-a1f9-4e29-8cb4-42aad6047268) · [小组后端原仓库](https://github.com/TCWJH/Low-Altitude-Aerial-Survey-and-Smart-Editing-System-for-Urban-and-Rural-Land-Cover) · [DroneSeg 参考项目](https://github.com/fahadsid1770/droneseg)
 
 ## 小组成员首次启动
 
@@ -10,16 +10,42 @@
 
 1. 安装并打开 **Docker Desktop**，等左下角显示引擎已运行。项目使用 Linux 容器，PostGIS、Redis、Java 和前端依赖由 Docker 准备。[Docker Desktop 官方安装说明](https://docs.docker.com/desktop/setup/install/windows-install/)
 2. 在本仓库点绿色 **Code → Download ZIP**，右键 ZIP 选择 **全部解压**。打开解压后能看到 `docker-compose.yml` 的文件夹。用 Git 的同学也可以克隆仓库。
-3. 双击 **`start.bat`**。首次启动需要联网下载和构建，保留窗口直到提示“软件课设已就绪”。脚本会生成本机专用配置，启动六个服务，在首页、数据库和推理服务就绪后打开浏览器。新下载的副本双击 `start-local.cmd` 也会进入这套流程。
+3. 双击 **`start-with-models.bat`** 使用两个七类分割模型和建筑提取。首次会校验并转换作者发布的 HRNet-W32、HD-Net 权重，同时下载小组发布的 UNetFormer 复训模型。只体验基础流程时可以双击 **`start.bat`**，直接启动 Compose。首次启动需要联网，保留窗口直到提示“软件课设已就绪”。脚本会在这台电脑生成独立的 `.env` 和数据卷。
 4. 用调查员账号 **`surveyor1`**、密码 **`123456`** 登录。点“新建调查任务”，上传仓库 `测试数据` 里的 `.tif`，即可查看地图、绘图、分析和导出。打开本机页面后可将它收藏。[打开本机软件课设](http://127.0.0.1:3000/)
 
-已有 Git 副本可先在项目目录运行 `git pull --ff-only`。通过 ZIP 更新的同学，若已有 Docker 任务，应将原项目的 `.env` 复制到新目录再启动，以复用原数据库的登录配置。保管好此文件，每台电脑首次部署都会生成自己的密钥。原部署电脑拥有完整原生运行环境时，`start-local.cmd` 仍可启动原生服务。
+已有 Git 副本可先在项目目录运行 `git pull --ff-only`。用 ZIP 更新已有 Docker 项目时，沿用自己电脑原项目的 `.env`，并用原 Compose 项目名启动，以复用自己的数据卷。原部署电脑拥有完整原生运行环境时，可继续使用 `start-local.cmd`。小组新机器选择上面的 Compose 入口，源码包带齐构建文件和测试航片。
+
+论文模型准备失败时，检查 Docker Desktop 以及 GitHub、Google Drive 和 PyTorch 下载地址的网络，重新运行 `start-with-models.bat`。项目基础模式仍可用 `start.bat` 启动，用于任务管理、规则分类、地图编辑、巡查、审核统计和成果交付。
 
 ### macOS 或 Linux
 
-安装支持 `docker compose up --wait` 的 Docker Compose v2。解压或克隆仓库，在项目根目录执行 `cp .env.example .env`。填写独立的随机值 `DB_PASSWORD`、`JWT_SECRET`、`INTERNAL_TOKEN`，其中 `JWT_SECRET` 至少 32 个 ASCII 字符。执行 `bash start.sh`，然后打开本机页面。安装了 PowerShell 7 的成员也可执行 `pwsh ./scripts/start-compose.ps1 -NoOpen` 自动完成配置并检查服务。
+安装支持 `docker compose up --wait` 的 Docker Compose v2。解压或克隆仓库，在项目根目录执行 `cp .env.example .env`。填写独立的随机值 `DB_PASSWORD`、`JWT_SECRET`、`INTERNAL_TOKEN`，其中 `JWT_SECRET` 至少 32 个 ASCII 字符。执行 `bash start.sh --models` 启用论文模型，执行 `bash start.sh` 使用基础模式。安装了 PowerShell 7 的成员也可执行 `pwsh ./scripts/start-compose.ps1 -WithModels -NoOpen` 自动完成配置并检查服务。
 
 每位成员的任务和影像保存在自己电脑的 Docker 数据卷。停止服务可在项目目录执行 `docker compose down`，再次运行启动脚本可继续工作。默认使用的本机端口为 3000、8000、8001、5432、6379。可用 `docker compose ps -a` 查看服务状态，或通过 `docker compose logs --tail 80` 查看启动失败的原因。[经前端访问数据库健康检查](http://127.0.0.1:3000/api/v1/health/db) · [推理服务健康检查](http://127.0.0.1:8001/infer/health)
+
+将 HRNet 的 ONNX 文件放入 `models/` 后，原生 Windows 启动器会自动选择该模型。Compose 部署可在本机 `.env` 中设置 `MODEL_VARIANT=hrnet` 并重启。规则基线使用 `pixel`，模拟流程使用 `mock`。确认四波段文件的第 4 波段含近红外数据后，规则模式可设置 `PIXEL_FOURTH_BAND_NIR=true`。
+
+## 顶栏业务模块
+
+- **作业总览** 汇总当前账号可访问的调查任务，优先显示逾期事项、审核阻断和待核查项。点队列卡片筛选并直达任务、巡查或交付检查。独立的“分给我的巡查”入口也适用于只负责核查指定点位的同学。
+- 一条完整的协作路径是计算并保存跨期对比，从变化地图创建巡查点，指派调查员和完成期限，收集现场结论，然后核对交付条件。研究与验收成员可以重新打开历史对比，查到当时所用的任务、成果版本和调查范围。
+
+- **变化监测** 从同一地区两次调查任务中选择版本。系统在两期影像与已存调查边界的共同范围内叠加图斑，计算地类转移面积。背景、缺少分类的区域与同一期类别冲突单独显示。可为农田转建设用地或水域变化切换底图、定位地块，并下载巡查候选表或 GeoJSON。
+- **建筑提取** 选择任务内的一景 GeoTIFF，用 HD-Net 生成候选。在影像上定位、筛选、排除或恢复轮廓，保存复核选择后可在任务统计页逐景查看栋数及面积，也可直接导出 GeoJSON 和 CSV。
+- **外业巡查** 可从变化地图对一处疑似变化创建巡查点，也可在所属任务的影像上取点。按耕地、水域、建设用地等类别登记，记录优先级、现场结论和处理记录，按状态导出 CSV，供外出复查。
+- **成果交付** 筛选已审核成果或工作稿，选择版本下载 ZIP。里面有图斑、分类面积表、中文 PDF 和带文件校验值的清单。存在调查边界时附质检图层，打包当前成果时可带上审核问题和巡查点。
+
+在“变化监测”选中一条记录，地图默认显示双期卷帘。拖动分隔线，或用方向键调整卷帘滑块，可以在同一地图视野比较两期影像。关闭图斑覆盖后可集中查看底图。地类转移矩阵包含两期类别的面积、基期占比和净增减，点选发生变化的单元格会联动地图及巡查候选。较早的快照仍可查看当时保存的变化类别。
+
+通过“外业巡查 → 巡查调度”查看七天的巡查安排、负责人工作量、逾期待办和未排期事项。有调度权限的成员可拖动待核查卡片或用“改期”选日期。点击事项可以查看原巡查点。
+
+仓库附有同一片区的两张真实航片，可用于观察新增建设片区并检查地图对齐。[戴维斯双期航片](测试数据/戴维斯双期航片/使用说明.md)
+
+变化成果可以命名保存。系统记录两期成果版本、各自的调查范围修订、巡查面积阈值和对比快照。打开已保存成果仍可查看当时的变化图斑、切换底图并导出。外业派单和现场结论分别记录修订，受派人可在“分给我的巡查”记录负责点位的结论。
+
+“交付检查”按选定成果版本核对图斑、审批状态、调查范围、未关闭的审核问题和待核查的巡查点。当前已审批版本通过条件后可下载已核验 ZIP。缺口、越界和重叠面积列入检查结果，供验收人员按项目容差复核。历史版本可下载工作稿。
+
+在单个任务点“导入与交付”，可预览 QGIS 等工具导出的 WGS 84 GeoJSON。面要素从 `class_id` 或 `cls_id` 读取类别，缺失时可选默认类别。文件通过几何和影像范围校验后可以分批追加。重复几何会被跳过，一批新增图斑写入一个新版本。
 
 ## 用样片验收
 
@@ -46,7 +72,7 @@
 | --- | --- |
 | [frontend](frontend/) | React、TypeScript、Vite、Leaflet 和 ECharts，含真实 API 客户端和前端演示模式 |
 | [backend](backend/) | Java 17、Spring Boot、认证、任务、空间编辑、版本、审核与导出 |
-| [inference](inference/) 和 [training](training/) | Java 模拟推理服务与单独的 LoveDA 训练配置 |
+| [inference](inference/) 和 [training](training/) | Java 像素分类、模拟流程与单独的 LoveDA 训练配置 |
 | [db](db/) | PostgreSQL / PostGIS 建表、版本和面积计算函数 |
 | [docs](docs/) 和 [docs/team](docs/team/) | 课设说明、接口契约、分工和交接文档 |
 | [scripts](scripts/) 和 [tests](tests/) | 启动与流程验收相关脚本 |

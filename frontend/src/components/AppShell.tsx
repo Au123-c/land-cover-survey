@@ -9,6 +9,7 @@ import { useAuthStore } from '../stores/authStore';
 import { useUiStore } from '../stores/uiStore';
 import type { Role } from '../types/api';
 import { BrandLogo } from './BrandLogo';
+import { NotificationBell } from './NotificationBell';
 import { ThemeLangControls } from './ThemeLangControls';
 
 interface AppShellProps {
@@ -38,13 +39,14 @@ export function AppShell({ children }: AppShellProps) {
   const user = useAuthStore((s) => s.user);
   const logout = useAuthStore((s) => s.logout);
   const theme = useUiStore((s) => s.theme);
+  const english = useUiStore((s) => s.lang === 'en');
   const { t, roleLabel } = useI18n();
 
   const { homePath, mapPath } = useTaskMapNavigation(user?.role);
   const isStatsActive =
     location.pathname === '/stats' || location.pathname.endsWith('/stats');
 
-  const navItems =
+  const roleNav =
     user?.role === 'reviewer'
       ? [
           {
@@ -94,6 +96,14 @@ export function AppShell({ children }: AppShellProps) {
               active: isStatsActive,
             },
           ];
+  const navItems = [
+    { label: english ? 'Work overview' : '作业总览', to: '/operations', active: location.pathname === '/operations' },
+    ...roleNav,
+    { label: english ? 'Change detection' : '变化监测', to: '/changes', active: location.pathname === '/changes' },
+    { label: english ? 'Building extraction' : '建筑提取', to: '/buildings', active: location.pathname === '/buildings' },
+    { label: english ? 'Field checks' : '外业巡查', to: '/field-checks', active: ['/field-checks', '/field-dispatch'].includes(location.pathname) },
+    { label: english ? 'Deliveries' : '成果交付', to: '/deliveries', active: location.pathname === '/deliveries' },
+  ];
 
   const handleLogout = () => {
     logout();
@@ -112,11 +122,12 @@ export function AppShell({ children }: AppShellProps) {
           </Link>
 
           {/* Zone 2: Clean single-line text navigation */}
-          <nav className="hidden md:flex items-center gap-7 h-full">
+          <nav aria-label={english ? 'Main navigation' : '主导航'} className="hidden lg:flex min-w-0 items-center gap-3 2xl:gap-6 h-full overflow-x-auto">
             {navItems.map((item) => (
               <Link
                 key={item.label}
                 to={item.to}
+                aria-current={item.active ? 'page' : undefined}
                 className={`h-full inline-flex items-center text-[13px] font-medium whitespace-nowrap shrink-0 border-b-2 transition-colors ${
                   item.active
                     ? 'border-[#1B4965] text-[#18181B]'
@@ -130,9 +141,10 @@ export function AppShell({ children }: AppShellProps) {
 
           {/* Zone 3: Theme/Lang controls + quiet user identity + Sign out */}
           <div className="flex items-center gap-3.5 shrink-0 text-xs">
+            <NotificationBell />
             <ThemeLangControls compact />
             {user && (
-              <span className="hidden sm:inline text-[#52525B] whitespace-nowrap">
+              <span className="hidden xl:inline text-[#52525B] whitespace-nowrap">
                 <span className="font-medium text-[#18181B]">
                   {user.display_name ?? user.username}
                 </span>
@@ -156,11 +168,12 @@ export function AppShell({ children }: AppShellProps) {
       </header>
 
       {/* Narrow-screen secondary nav */}
-      <div className="md:hidden bg-white border-b border-[#E4E7EC] px-4 py-2 flex items-center gap-5 overflow-x-auto">
+      <nav aria-label={english ? 'Main navigation' : '主导航'} className="lg:hidden bg-white border-b border-[#E4E7EC] px-4 py-2 flex items-center gap-5 overflow-x-auto">
         {navItems.map((item) => (
           <Link
             key={item.label}
             to={item.to}
+            aria-current={item.active ? 'page' : undefined}
             className={`text-xs font-medium whitespace-nowrap shrink-0 ${
               item.active ? 'text-[#1B4965]' : 'text-[#52525B]'
             }`}
@@ -168,7 +181,7 @@ export function AppShell({ children }: AppShellProps) {
             {item.label}
           </Link>
         ))}
-      </div>
+      </nav>
 
       <main className="flex-1">{children}</main>
     </div>

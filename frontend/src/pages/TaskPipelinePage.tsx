@@ -50,12 +50,13 @@ import {
   canEditTaskPolygons,
   canStartInference,
   canViewTaskPolygons,
-  isTaskOwner,
+  isTaskParticipant,
 } from '../constants/landCover';
 import { useI18n } from '../i18n/translations';
 import { useAuthStore } from '../stores/authStore';
 import { useToastStore } from '../stores/toastStore';
 import { createSampleGeoTiffFile } from '../utils/geotiffParser';
+import { formatImageResolution } from '../utils/geo';
 import {
   ApiError,
   type BBox,
@@ -74,13 +75,6 @@ const STATUS_SWATCH_COLOR: Record<TaskStatus, string> = {
   done: '#15803D',
   failed: '#BE123C',
 };
-
-const MODEL_PRESETS = [
-  { id: 'convnext-b-upernet', label: 'ConvNeXt-B + UPerNet (Default)' },
-  { id: 'segformer-b4', label: 'SegFormer-B4 (Lightweight)' },
-  { id: 'swin-l-upernet', label: 'Swin-L + UPerNet (High Accuracy)' },
-  { id: 'custom', label: 'Custom Model ID...' },
-];
 
 function formatBytes(bytes: number): string {
   if (bytes >= 1024 * 1024) {
@@ -188,11 +182,7 @@ export function TaskPipelinePage() {
   const [failedItems, setFailedItems] = useState<FailedRetryItem[]>([]);
   const [selectedImageIds, setSelectedImageIds] = useState<string[]>([]);
   const [previewUrls, setPreviewUrls] = useState<Record<string, string>>({});
-
-  // Model inference parameters
-  const [modelPreset, setModelPreset] = useState<string>('convnext-b-upernet');
-  const [customModelId, setCustomModelId] = useState<string>('custom-uav-seg-v1');
-  const [enableTta, setEnableTta] = useState(false);
+  const [modelChoice, setModelChoice] = useState<{ taskId: string; modelId: string }>();
 
   // WebSocket live progress state (used when USE_MOCK=false)
   const [wsProgress, setWsProgress] = useState<Progress | null>(null);
@@ -225,6 +215,27 @@ export function TaskPipelinePage() {
   const images = useMemo(() => imagesQuery.data?.items ?? [], [imagesQuery.data]);
   const isInferring = task?.status === 'inferring';
   const hasPredictions = Boolean(task && canViewTaskPolygons(task));
+  const modelQuery = useQuery({
+    queryKey: ['inference-model', user?.id, taskId],
+    queryFn: inferenceApi.getModel,
+    enabled: !USE_MOCK && Boolean(user && task && canStartInference(task)),
+    retry: false,
+  });
+  const nextModel = modelQuery.data?.status === 'ok' ? modelQuery.data : undefined;
+  const modelCatalog = Array.isArray(nextModel?.models) ? nextModel.models : undefined;
+  const chosenModel = modelCatalog?.find((row) => row.available && modelChoice?.taskId === taskId && row.id === modelChoice?.modelId)
+    ?? modelCatalog?.find((row) => row.available && row.id === nextModel?.default_model_id)
+    ?? modelCatalog?.find((row) => row.available);
+  const modelReference = modelCatalog ? chosenModel?.reference_url : nextModel?.reference_url;
+  const modelUnavailable = modelCatalog ? !chosenModel : nextModel?.model_loaded === false;
+  const checkingModel = !USE_MOCK && modelQuery.isPending;
+
+  useEffect(() => {
+    if (!modelChoice) return;
+    if (modelChoice.taskId !== taskId || modelCatalog?.every((row) => row.id !== modelChoice.modelId || !row.available)) {
+      setModelChoice(undefined);
+    }
+  }, [modelCatalog, modelChoice, taskId]);
 
   const progressQuery = useQuery({
     queryKey: ['progress', taskId],
@@ -380,15 +391,14 @@ export function TaskPipelinePage() {
   const canModifyPipeline = useMemo(() => {
     if (!task || !user) return false;
     if (user.role === 'reviewer') return false;
-    const isOwnerOrAdmin = isTaskOwner(task, user) || user.role === 'admin';
-    if (!isOwnerOrAdmin) return false;
+    if (!isTaskParticipant(task, user) && user.role !== 'admin') return false;
     return task.status === 'pending' || task.status === 'uploading' || task.status === 'failed';
   }, [task, user]);
 
   const canCancelActiveInference = useMemo(() => {
     if (!task || !user) return false;
     if (task.status !== 'inferring') return false;
-    return isTaskOwner(task, user) || user.role === 'admin';
+    return isTaskParticipant(task, user) || user.role === 'admin';
   }, [task, user]);
 
   const [confirmManual, setConfirmManual] = useState(false);
@@ -490,13 +500,10 @@ export function TaskPipelinePage() {
 
   const startInferenceMutation = useMutation({
     mutationFn: () => {
-      const resolvedModel =
-        modelPreset === 'custom' ? customModelId.trim() || 'convnext-b-upernet' : modelPreset;
       prevProgressStatusRef.current = null;
       return inferenceApi.start(taskId!, {
-        model: resolvedModel,
-        tta: enableTta,
         image_ids: selectedImageIds.length > 0 ? selectedImageIds : null,
+        ...(chosenModel ? { model: chosenModel.id } : {}),
       });
     },
     onSuccess: (res) => {
@@ -778,7 +785,7 @@ export function TaskPipelinePage() {
       </div>
 
       <SurveyToolsNav task={task} />
-      {!USE_MOCK && user?.role === 'surveyor' && isTaskOwner(task,user) && canStartInference(task) && images.length > 0 &&
+      {!USE_MOCK && user?.role === 'surveyor' && isTaskParticipant(task,user) && canStartInference(task) && images.length > 0 &&
         <section className="flex flex-wrap items-center justify-between gap-3 rounded border border-slate-200 bg-white px-4 py-3">
           <div><h2 className="text-sm font-semibold">{isEn ? 'Manual mapping from imagery' : '从影像开始人工绘图'}</h2>
             <p className="mt-1 text-xs text-slate-600">{isEn ? 'Finish uploading scenes first. Starting manual mapping locks this image set and opens an empty editable version.' : '请先传齐影像。开始后将锁定本批影像，并在地图编辑器中建立空白版本，供你逐块描绘。'}</p></div>
@@ -1456,7 +1463,7 @@ export function TaskPipelinePage() {
                                 {img.width} × {img.height}
                               </div>
                               <div className="text-[11px] text-[#71717A]">
-                                {img.resolution_m.toFixed(2)} m/px
+                                {formatImageResolution(img.resolution_m)}
                               </div>
                             </td>
                             <td className="py-2.5 px-3 whitespace-nowrap">
@@ -1634,7 +1641,7 @@ export function TaskPipelinePage() {
                       {activeProgress?.error ??
                         (isEn
                           ? 'Please verify imagery CRS / integrity and retry prediction.'
-                          : '请检查航拍影像完整性或调整模型参数后重试预测。')}
+                          : '请检查航拍影像坐标系和文件完整性后重试预测。')}
                     </p>
                   </div>
                 )}
@@ -1651,67 +1658,37 @@ export function TaskPipelinePage() {
                 )}
 
                 <div className="space-y-3 text-xs">
-                  <div>
-                    <label
-                      htmlFor="model-select"
-                      className="block text-[#52525B] font-medium mb-1"
-                    >
-                      {isEn ? 'Segmentation Model' : '预测模型标识 (model)'}
-                    </label>
-                    <select
-                      id="model-select"
-                      value={modelPreset}
-                      disabled={!canModifyPipeline}
-                      onChange={(e) => setModelPreset(e.target.value)}
-                      className="w-full h-8 px-2.5 text-xs bg-white border border-[#D0D5DD] rounded text-[#18181B] focus:outline-none focus:border-[#1B4965] disabled:opacity-60"
-                    >
-                      {MODEL_PRESETS.map((m) => (
-                        <option key={m.id} value={m.id}>
-                          {m.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  {modelPreset === 'custom' && (
-                    <div>
-                      <label
-                        htmlFor="custom-model-id"
-                        className="block text-[#52525B] font-medium mb-1"
-                      >
-                        {isEn ? 'Custom Model Name' : '自研模型名称'}
-                      </label>
-                      <input
-                        id="custom-model-id"
-                        type="text"
-                        value={customModelId}
-                        disabled={!canModifyPipeline}
-                        onChange={(e) => setCustomModelId(e.target.value)}
-                        placeholder="e.g. lai-lcs-unetformer-v2"
-                        className="w-full h-8 px-2.5 text-xs font-mono-tabular bg-white border border-[#D0D5DD] rounded focus:outline-none focus:border-[#1B4965]"
-                      />
-                    </div>
-                  )}
-
-                  <label className="flex items-start gap-2 text-[#3F3F46] cursor-pointer select-none pt-0.5">
-                    <input
-                      type="checkbox"
-                      checked={enableTta}
-                      disabled={!canModifyPipeline}
-                      onChange={(e) => setEnableTta(e.target.checked)}
-                      className="mt-0.5 accent-[#1B4965]"
-                    />
-                    <span>
-                      <span className="font-medium text-[#18181B]">
-                        {isEn ? 'Enable TTA (Test-Time Augmentation)' : '启用多尺度翻转增强 (TTA)'}
-                      </span>
-                      <span className="block text-[11px] text-[#71717A] mt-0.5">
-                        {isEn
-                          ? 'Higher boundary precision on small rooftops & roads; ~1.6× inference time.'
-                          : '提升细小建筑与田埂边界精度，推理耗时约为标准模式 1.6 倍。'}
-                      </span>
-                    </span>
-                  </label>
+                  {canStartInference(task) && <div className="space-y-1.5">
+                    {modelCatalog ? <label htmlFor="prediction-model" className="block font-medium text-[#52525B]">
+                      {isEn ? 'Model for the next prediction' : '下次预测使用的模型'}
+                    </label> : <p className="font-medium text-[#52525B]">{isEn ? 'Model for the next prediction' : '下次预测使用的模型'}</p>}
+                    {USE_MOCK ? <p className="text-[#52525B]">{isEn ? 'Demo inference' : '演示推理'}</p>
+                      : nextModel ? <>
+                        {modelCatalog ? <select id="prediction-model"
+                          className="min-h-8 w-full rounded border border-[#D0D5DD] bg-white px-2 text-[#18181B] focus:outline-2 focus:outline-[#1B4965] disabled:opacity-60"
+                          value={chosenModel?.id ?? ''} disabled={!chosenModel || !canModifyPipeline || startInferenceMutation.isPending}
+                          onChange={(event) => setModelChoice({ taskId: task.id, modelId: event.target.value })}>
+                          {!chosenModel && <option value="">{isEn ? 'No model available' : '暂无可用模型'}</option>}
+                          {modelCatalog.map((row) => <option key={row.id} value={row.id} disabled={!row.available}>
+                            {row.name}{!row.available && (isEn ? ' (unavailable)' : '（暂不可用）')}
+                          </option>)}
+                        </select> : <p className="break-words font-semibold text-[#18181B]">{nextModel.model}</p>}
+                        {!modelCatalog && nextModel.model_variant !== 'hrnet' && <p className="text-[#52525B]">
+                          {nextModel.model_variant === 'pixel' ? (isEn ? 'Pixel-rule classification' : '像素规则分类')
+                            : (isEn ? 'Simulated inference' : '模拟推理')}
+                        </p>}
+                        {modelUnavailable && <p role="alert" className="text-rose-700">
+                          {isEn ? 'No prediction model is ready.' : '模型尚未就绪。'}
+                          <button type="button" className="ml-2 underline" onClick={() => void modelQuery.refetch()}>{isEn ? 'Check again' : '重新检查'}</button>
+                        </p>}
+                        {modelReference?.startsWith('https://') && <a className="font-medium text-[#1B4965] underline" href={modelReference} target="_blank" rel="noreferrer">
+                          {isEn ? 'Research reference' : '研究来源'}
+                        </a>}
+                      </> : <p role="status" className="text-[#52525B]">{checkingModel
+                        ? (isEn ? 'Checking inference model…' : '正在读取推理模型…')
+                        : (isEn ? 'Model status is unavailable. Prediction uses the server configuration.' : '暂时无法读取模型状态。预测使用服务端配置。')}
+                      </p>}
+                  </div>}
 
                   <div className="pt-2.5 border-t border-[#F1F3F5] space-y-1.5 text-[11.5px]">
                     <div className="flex items-center justify-between text-[#52525B]">
@@ -1741,6 +1718,7 @@ export function TaskPipelinePage() {
                     disabled={
                       images.length === 0 ||
                       !canStartInference(task) ||
+                      checkingModel || modelUnavailable ||
                       startInferenceMutation.isPending || manual.isPending
                     }
                     onClick={() => startInferenceMutation.mutate()}
@@ -1839,7 +1817,8 @@ export function TaskPipelinePage() {
                 ['POST', '/api/v1/tasks/{id}/images', 'multipart/form-data (files[]) → 解析 GeoTIFF CRS / bbox 返回 { uploaded, failed }'],
                 ['GET', '/api/v1/tasks/{id}/images', '获取任务影像列表及 preview_url / WGS84 bbox'],
                 ['DELETE', '/api/v1/images/{id}', '删除指定航拍影像并重算任务 bbox'],
-                ['POST', '/api/v1/tasks/{id}/infer', '{ model, tta, image_ids } → 202 { inference_ids, patches_total }'],
+                ['GET', '/api/v1/inference/model', '{ default_model_id, models }'],
+                ['POST', '/api/v1/tasks/{id}/infer', '{ model, image_ids } → 202 { inference_ids, patches_total }'],
                 ['GET / WS', '/api/v1/tasks/{id}/progress', '轮询或 WebSocket 推送 percent / patches_done / images[]'],
                 ['POST', '/api/v1/tasks/{id}/cancel', '中止进行中的推理任务并回退至 uploading'],
               ].map(([method, path, note]) => (

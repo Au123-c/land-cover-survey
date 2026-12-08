@@ -119,6 +119,10 @@ export function isTaskOwner(task: Task, user: User | null): boolean {
   return task.owner.id === user.id;
 }
 
+export function isTaskParticipant(task: Task, user: User | null): boolean {
+  return user !== null && (isTaskOwner(task, user) || task.assignee === user.username);
+}
+
 export function canViewTaskPolygons(task: Task): boolean {
   return task.status === 'reviewing' || task.status === 'done';
 }
@@ -127,12 +131,12 @@ export function canEditTaskPolygons(task: Task, user: User | null): boolean {
   if (!user) return false;
   if (task.status !== 'reviewing') return false;
   if (user.role !== 'surveyor') return false;
-  return isTaskOwner(task, user);
+  return isTaskParticipant(task, user);
 }
 
 export function canSubmitTaskReview(task: Task, user: User | null): boolean {
   if (!user) return false;
-  return task.status === 'reviewing' && user.role === 'surveyor' && isTaskOwner(task, user);
+  return task.status === 'reviewing' && user.role === 'surveyor' && isTaskParticipant(task, user);
 }
 
 export function canReviewTask(task: Task, user: User | null): boolean {

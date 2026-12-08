@@ -49,8 +49,9 @@ public class TaskController {
                                     @RequestParam(name = "status", required = false) String status,
                                     @RequestParam(required = false) String keyword,
                                     @RequestParam(required = false) Boolean mine,
-                                    @RequestParam(required = false) String sort) {
-        return tasks.list(principal, page, pageSize, status, keyword, mine, sort);
+                                    @RequestParam(required = false) String sort,
+                                    @RequestParam(required = false) Boolean assigned) {
+        return tasks.list(principal, page, pageSize, status, keyword, mine, sort, assigned);
     }
 
     @PostMapping

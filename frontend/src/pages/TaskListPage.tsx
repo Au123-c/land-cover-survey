@@ -54,6 +54,7 @@ export function TaskListPage() {
   const [keyword, setKeyword] = useState('');
   const [selectedStatus, setSelectedStatus] = useState<TaskStatus | 'all'>('all');
   const [onlyMine, setOnlyMine] = useState(false);
+  const [onlyAssigned, setOnlyAssigned] = useState(false);
   const [sort, setSort] = useState<'created_at_desc' | 'deadline_asc'>('created_at_desc');
   const [viewMode, setViewMode] = useState<'table' | 'grid'>('table');
   const [createOpen, setCreateOpen] = useState(false);
@@ -67,9 +68,10 @@ export function TaskListPage() {
       status: selectedStatus === 'all' ? undefined : [selectedStatus],
       keyword: keyword.trim() || undefined,
       mine: onlyMine ? true : undefined,
+      assigned: onlyAssigned ? true : undefined,
       sort,
     }),
-    [selectedStatus, keyword, onlyMine, sort],
+    [selectedStatus, keyword, onlyMine, onlyAssigned, sort],
   );
 
   const allVisibleQuery = useQuery({
@@ -210,6 +212,16 @@ export function TaskListPage() {
               <span>{t('only_mine')}</span>
             </label>
           )}
+
+          <label className="inline-flex items-center gap-1.5 h-8 px-2.5 bg-white border border-[#D0D5DD] rounded text-xs text-[#3F3F46] cursor-pointer select-none whitespace-nowrap">
+            <input
+              type="checkbox"
+              checked={onlyAssigned}
+              onChange={(e) => setOnlyAssigned(e.target.checked)}
+              className="accent-[#1B4965]"
+            />
+            <span>分配给我</span>
+          </label>
         </div>
 
         <div className="flex items-center gap-2 shrink-0">

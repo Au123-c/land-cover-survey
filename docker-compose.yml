@@ -46,7 +46,7 @@ services:
       INTERNAL_TOKEN: ${INTERNAL_TOKEN:?INTERNAL_TOKEN is required}
       INFERENCE_URL: http://inference:8001
       BACKEND_INTERNAL_URL: http://backend:8000
-      MODEL_VARIANT: ${MODEL_VARIANT:-mock}
+      MODEL_VARIANT: ${MODEL_VARIANT:-pixel}
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
       CLIP_ENABLED: ${CLIP_ENABLED:-false}
     ports:
@@ -80,7 +80,7 @@ services:
       INTERNAL_TOKEN: ${INTERNAL_TOKEN:?INTERNAL_TOKEN is required}
       INFERENCE_URL: http://inference:8001
       BACKEND_INTERNAL_URL: http://backend:8000
-      MODEL_VARIANT: ${MODEL_VARIANT:-mock}
+      MODEL_VARIANT: ${MODEL_VARIANT:-pixel}
       # worker 也会实例化 JwtService（校验 token 用），secret 必须与 backend 一致且 ≥32 字节
       JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required}
       CLIP_ENABLED: ${CLIP_ENABLED:-false}
@@ -98,7 +98,10 @@ services:
     environment:
       REDIS_HOST: redis
       INTERNAL_TOKEN: ${INTERNAL_TOKEN:?INTERNAL_TOKEN is required}
-      MODEL_VARIANT: ${MODEL_VARIANT:-mock}
+      MODEL_VARIANT: ${MODEL_VARIANT:-pixel}
+      PIXEL_FOURTH_BAND_NIR: ${PIXEL_FOURTH_BAND_NIR:-false}
+      LAND_COVER_MODEL_PATH: /models/hrnet-w32-loveda.onnx
+      BUILDING_MODEL_PATH: /models/hd-net-whu.onnx
       # 后端用 snake_case 发 {inference_id, image_path, callback_url}。这里显式设置，
       # 这样即使镜像里 application.yml 落后于源码（曾经因此 image_path 为 null → 500），
       # 也能正确反序列化，不用为一个属性重建 14 分钟的镜像。
@@ -107,6 +110,7 @@ services:
       - "127.0.0.1:8001:8001"
     volumes:
       - data:/data
+      - ./models:/models:ro
     depends_on:
       redis:
         condition: service_healthy

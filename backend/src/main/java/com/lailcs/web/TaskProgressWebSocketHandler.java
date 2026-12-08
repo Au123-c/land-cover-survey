@@ -9,6 +9,7 @@ import com.lailcs.repo.TaskRepository;
 import com.lailcs.repo.UserRepository;
 import com.lailcs.security.JwtService;
 import com.lailcs.service.InferenceService;
+import com.lailcs.service.TaskService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -79,11 +80,11 @@ public class TaskProgressWebSocketHandler extends TextWebSocketHandler {
         }
         var user = users.findById(userId).orElse(null);
         TaskRow task = tasks.findById(taskId).orElse(null);
-        if (user == null || task == null) {
+        if (user == null || !user.active() || task == null) {
             session.close(new CloseStatus(4404, "任务不存在"));
             return;
         }
-        if ("surveyor".equals(user.role()) && !task.ownerId().equals(userId)) {
+        if ("surveyor".equals(user.role()) && !TaskService.isParticipant(task, userId, user.username())) {
             session.close(new CloseStatus(4404, "任务不存在"));
             return;
         }
@@ -92,7 +93,8 @@ public class TaskProgressWebSocketHandler extends TextWebSocketHandler {
         ScheduledFuture<?> job = scheduler.scheduleAtFixedRate(() -> {
             try {
                 TaskRow current = tasks.findById(taskId).orElse(null);
-                if (current == null) {
+                if (current == null || ("surveyor".equals(user.role())
+                        && !TaskService.isParticipant(current, userId, user.username()))) {
                     close(session, new CloseStatus(4404, "任务不存在"));
                     return;
                 }

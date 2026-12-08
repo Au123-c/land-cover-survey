@@ -97,10 +97,13 @@ public class InferenceService {
         UUID batchId = UUID.randomUUID();
         List<UUID> ids = new ArrayList<>();
         int patchesTotal = 0;
+        String variant = props.getModelVariant();
+        boolean learned = "hrnet".equals(variant);
+        String selectedModel = model == null ? props.getDefaultModel() : model;
         for (ImageRow img : targets) {
             UUID inferenceId = UUID.randomUUID();
             inferences.insert(inferenceId, task.id(), img.id(), batchId,
-                    model == null ? props.getDefaultModel() : model, tta, img.patchesCount());
+                    selectedModel, !learned && tta, img.patchesCount());
             ids.add(inferenceId);
             patchesTotal += img.patchesCount();
         }

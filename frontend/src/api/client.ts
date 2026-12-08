@@ -6,7 +6,7 @@ const REFRESH_TOKEN_KEY = 'lai_lcs_refresh_token';
 
 export function getStoredAccessToken(): string | null {
   try {
-    return localStorage.getItem(TOKEN_KEY);
+    return sessionStorage.getItem(TOKEN_KEY);
   } catch {
     return null;
   }
@@ -14,19 +14,55 @@ export function getStoredAccessToken(): string | null {
 
 export function setStoredTokens(accessToken: string, refreshToken?: string): void {
   try {
-    localStorage.setItem(TOKEN_KEY, accessToken);
+    sessionStorage.setItem(TOKEN_KEY, accessToken);
     if (refreshToken) {
-      localStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
+      sessionStorage.setItem(REFRESH_TOKEN_KEY, refreshToken);
+    } else {
+      sessionStorage.removeItem(REFRESH_TOKEN_KEY);
     }
+    localStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(REFRESH_TOKEN_KEY);
   } catch {
     // Ignore storage quota / sandbox restrictions
   }
 }
 
+function tokenBelongsToUser(token: string, userId: string, kind: 'access' | 'refresh'): boolean {
+  if (token.startsWith(`mock-${kind}-${userId}-`)) return true;
+
+  const payload = token.split('.')[1];
+  if (!payload) return false;
+  try {
+    const base64 = payload.replace(/-/g, '+').replace(/_/g, '/');
+    const claims = JSON.parse(atob(base64)) as { sub?: string };
+    return claims.sub === userId;
+  } catch {
+    return false;
+  }
+}
+
+/** Move a pre-upgrade session into its own tab only when both identities agree. */
+export function restoreStoredSession(userId: string): boolean {
+  try {
+    const current = getStoredAccessToken();
+    if (current) return tokenBelongsToUser(current, userId, 'access');
+
+    const legacy = localStorage.getItem(TOKEN_KEY);
+    if (!legacy || !tokenBelongsToUser(legacy, userId, 'access')) return false;
+
+    const refresh = localStorage.getItem(REFRESH_TOKEN_KEY);
+    const matchingRefresh = refresh && tokenBelongsToUser(refresh, userId, 'refresh');
+    setStoredTokens(legacy, matchingRefresh ? refresh : undefined);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function clearStoredTokens(): void {
   try {
-    localStorage.removeItem(TOKEN_KEY);
-    localStorage.removeItem(REFRESH_TOKEN_KEY);
+    sessionStorage.removeItem(TOKEN_KEY);
+    sessionStorage.removeItem(REFRESH_TOKEN_KEY);
   } catch {
     // Ignore
   }
@@ -54,7 +90,9 @@ apiClient.interceptors.response.use(
     const status = error.response?.status ?? 500;
     const data = error.response?.data;
 
-    if (status === 401 && error.config && !error.config.url?.includes('/auth/')) {
+    const accessToken = getStoredAccessToken();
+    if (status === 401 && accessToken && error.config && !error.config.url?.includes('/auth/') &&
+        error.config.headers.Authorization === `Bearer ${accessToken}`) {
       clearStoredTokens();
     }
 

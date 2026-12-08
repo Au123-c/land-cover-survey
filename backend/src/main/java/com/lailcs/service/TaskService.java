@@ -4,6 +4,7 @@ import com.lailcs.common.ApiException;
 import com.lailcs.common.TaskState;
 import com.lailcs.domain.Rows.ReviewRow;
 import com.lailcs.domain.Rows.TaskRow;
+import com.lailcs.domain.Rows.UserRow;
 import com.lailcs.dto.AuthDtos.PageResult;
 import com.lailcs.dto.AuthDtos.ReviewRecordOut;
 import com.lailcs.dto.AuthDtos.UserBrief;
@@ -12,6 +13,7 @@ import com.lailcs.dto.TaskDtos.SubmitIn;
 import com.lailcs.dto.TaskDtos.TaskCreate;
 import com.lailcs.dto.TaskDtos.TaskOut;
 import com.lailcs.dto.TaskDtos.TaskPatch;
+import com.lailcs.repo.ReviewIssueRepository;
 import com.lailcs.repo.TaskRepository;
 import com.lailcs.repo.UserRepository;
 import com.lailcs.repo.VersionRepository;
@@ -33,40 +35,60 @@ public class TaskService {
     private final TaskRepository tasks;
     private final UserRepository users;
     private final VersionRepository versions;
+    private final NotificationService notifications;
+    private final ReviewIssueRepository reviewIssues;
 
-    public TaskService(TaskRepository tasks, UserRepository users, VersionRepository versions) {
+    public TaskService(TaskRepository tasks, UserRepository users, VersionRepository versions,
+                       NotificationService notifications, ReviewIssueRepository reviewIssues) {
         this.tasks = tasks;
         this.users = users;
         this.versions = versions;
+        this.notifications = notifications;
+        this.reviewIssues = reviewIssues;
     }
 
     // ---------------- 权限入口 ----------------
 
     /**
-     * 查看任务：surveyor 看别人的任务返回 404（不暴露"存在但无权"），reviewer / admin 可看全部。
+     * 调查员可查看自己创建和分配给自己的任务。审核员和管理员可查看全部。
      */
     public TaskRow getForView(AuthPrincipal principal, UUID taskId) {
         TaskRow task = tasks.findById(taskId).orElseThrow(() -> ApiException.notFound("任务"));
         if (principal.canSeeAllTasks()) {
             return task;
         }
-        if (!task.ownerId().equals(principal.id())) {
+        if (!isParticipant(task, principal.id(), principal.username())) {
             throw ApiException.notFound("任务");
         }
         return task;
     }
 
-    /** 编辑任务：owner / reviewer / admin。 */
+    public static boolean isParticipant(TaskRow task, UUID userId, String username) {
+        return task.ownerId().equals(userId) || username.equals(task.assignee());
+    }
+
+    /** 编辑成果：创建者、责任人、审核员或管理员。 */
     public TaskRow getForEdit(AuthPrincipal principal, UUID taskId, boolean lock) {
         TaskRow task = lock ? tasks.findByIdForUpdate(taskId).orElse(null) : tasks.findById(taskId).orElse(null);
         if (task == null) {
             throw ApiException.notFound("任务");
         }
-        boolean allowed = principal.canSeeAllTasks() || task.ownerId().equals(principal.id());
+        boolean allowed = principal.canSeeAllTasks() || isParticipant(task, principal.id(), principal.username());
         if (!allowed) {
             throw ApiException.forbidden("无权编辑该任务");
         }
         return task;
+    }
+
+    public TaskRow getForParticipantAction(AuthPrincipal principal, UUID taskId) {
+        TaskRow task = tasks.findByIdForUpdate(taskId).orElseThrow(() -> ApiException.notFound("任务"));
+        if (principal.isAdmin() || isParticipant(task, principal.id(), principal.username())) {
+            return task;
+        }
+        if (principal.isReviewer()) {
+            throw ApiException.forbidden("请由任务创建者或责任人执行该操作");
+        }
+        throw ApiException.notFound("任务");
     }
 
     /** owner 专属操作（改名、删除、提交审核）：surveyor 非本人 → 404，reviewer → 403。 */
@@ -95,18 +117,20 @@ public class TaskService {
         if (name.isEmpty()) {
             throw ApiException.validationError("任务名称不能为空", List.of(ApiException.fieldError("name", "不能为空")));
         }
+        String assignee = validateAssignee(body.assignee());
         UUID id = UUID.randomUUID();
         try {
-            tasks.insert(id, name, body.description(), body.assignee(), body.deadline(), principal.id());
+            tasks.insert(id, name, body.description(), assignee, body.deadline(), principal.id());
         } catch (DataIntegrityViolationException e) {
             // 任务名全局唯一（tasks.name UNIQUE）
             throw ApiException.taskNameDuplicated();
         }
+        notifyAssigned(principal, assignee, id, name);
         return toTaskOut(tasks.findById(id).orElseThrow(() -> ApiException.notFound("任务")));
     }
 
     public PageResult<TaskOut> list(AuthPrincipal principal, int page, int pageSize, String statusCsv,
-                                    String keyword, Boolean mine, String sort) {
+                                    String keyword, Boolean mine, String sort, Boolean assigned) {
         List<String> statuses = new ArrayList<>();
         if (statusCsv != null && !statusCsv.isBlank()) {
             for (String s : statusCsv.split(",")) {
@@ -115,13 +139,18 @@ public class TaskService {
                 }
             }
         }
-        // surveyor 只看自己的；任何人都可以显式 mine=true 只看自己的
-        UUID ownerFilter = (principal.isSurveyor() || Boolean.TRUE.equals(mine)) ? principal.id() : null;
+        // surveyor 默认只看自己的；mine=true 任何人只看自己的；
+        // [扩展] assigned=true 只看分配给我的（surveyor 也能看到别人建、指派给自己的任务）
+        boolean onlyMine = Boolean.TRUE.equals(mine);
+        boolean onlyAssigned = Boolean.TRUE.equals(assigned);
+        UUID ownerFilter = onlyMine || (principal.isSurveyor() && !onlyAssigned) ? principal.id() : null;
+        String assigneeFilter = onlyAssigned ? principal.username() : null;
 
         int safePage = Math.max(page, 1);
         int safeSize = Math.min(Math.max(pageSize, 1), 100);
-        long total = tasks.count(ownerFilter, statuses, keyword);
-        List<TaskOut> items = tasks.list(ownerFilter, statuses, keyword, sort, (safePage - 1) * safeSize, safeSize)
+        long total = tasks.count(ownerFilter, statuses, keyword, assigneeFilter);
+        List<TaskOut> items = tasks.list(ownerFilter, statuses, keyword, assigneeFilter, sort,
+                        (safePage - 1) * safeSize, safeSize)
                 .stream().map(this::toTaskOut).toList();
         return new PageResult<>(items, total, safePage, safeSize);
     }
@@ -147,7 +176,11 @@ public class TaskService {
             fields.put("description", body.description());
         }
         if (body.assignee() != null) {
-            fields.put("assignee", body.assignee());
+            String assignee = validateAssignee(body.assignee());
+            fields.put("assignee", assignee);
+            if (assignee == null || !assignee.equals(task.assignee())) {
+                notifyAssigned(principal, assignee, taskId, task.name());
+            }
         }
         if (body.deadline() != null) {
             fields.put("deadline", body.deadline());
@@ -174,7 +207,7 @@ public class TaskService {
      */
     @Transactional
     public TaskOut submit(AuthPrincipal principal, UUID taskId, SubmitIn body) {
-        TaskRow task = getForOwnerAction(principal, taskId, true);
+        TaskRow task = getForParticipantAction(principal, taskId);
         TaskState.ensureAction(task, "review");
         String comment = body == null ? null : body.comment();
         versions.insertReview(taskId, task.currentVersion(), "submit", comment, principal.id());
@@ -195,14 +228,68 @@ public class TaskService {
             throw ApiException.validationError("驳回必须填写意见",
                     List.of(ApiException.fieldError("comment", "驳回必须填写意见")));
         }
+        // [扩展] 阻断型审核问题未清零时不能通过（见契约 §4.10）
+        if ("approve".equals(action)) {
+            long unresolved = reviewIssues.countBlockingUnresolved(taskId);
+            if (unresolved > 0) {
+                throw ApiException.validationError(
+                        "存在 " + unresolved + " 个未解决的审核问题，全部解决后才能通过", null);
+            }
+        }
         versions.insertReview(taskId, task.currentVersion(), action, body.comment(), principal.id());
         if ("approve".equals(action)) {
             transition(task, TaskState.DONE);
+        }
+        String message = "approve".equals(action)
+                ? "任务「" + task.name() + "」已通过审核"
+                : "任务「" + task.name() + "」被驳回：" + truncate(body.comment(), 200);
+        if (!task.ownerId().equals(principal.id())) {
+            notifications.notify(task.ownerId(), taskId, action, message);
+        }
+        if (task.assignee() != null) {
+            users.findByUsername(task.assignee()).filter(UserRow::active).map(UserRow::id)
+                    .filter(id -> !id.equals(task.ownerId()) && !id.equals(principal.id()))
+                    .ifPresent(id -> notifications.notify(id, taskId, action, message));
         }
         return toTaskOut(tasks.findById(taskId).orElseThrow(() -> ApiException.notFound("任务")));
     }
 
     // ---------------- 内部工具 ----------------
+
+    /**
+     * [扩展] assignee 必须是系统内活跃用户（按 username 精确匹配）。
+     * 空白视为"未分配"返回 null；不是系统用户返回 422。
+     */
+    private String validateAssignee(String assignee) {
+        if (assignee == null) {
+            return null;
+        }
+        String trimmed = assignee.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        users.findByUsername(trimmed)
+                .filter(UserRow::active)
+                .orElseThrow(() -> ApiException.validationError("分配人不存在或已停用",
+                        List.of(ApiException.fieldError("assignee", "用户「" + trimmed + "」不存在或已停用"))));
+        return trimmed;
+    }
+
+    /** 分配后通知被分配人（自己分配给自己不打扰）。 */
+    private void notifyAssigned(AuthPrincipal principal, String assignee, UUID taskId, String taskName) {
+        if (assignee == null || assignee.equals(principal.username())) {
+            return;
+        }
+        users.findByUsername(assignee).ifPresent(u ->
+                notifications.notify(u.id(), taskId, "assign", "任务「" + taskName + "」已分配给你"));
+    }
+
+    private static String truncate(String text, int max) {
+        if (text == null || text.length() <= max) {
+            return text;
+        }
+        return text.substring(0, max) + "…";
+    }
 
     /** 统一的状态流转入口：非法流转 → 409 TASK_STATE_INVALID。 */
     public void transition(TaskRow task, String to) {

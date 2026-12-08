@@ -12,9 +12,13 @@ import {
   type ExportFormat,
   type ImageItem,
   type ImageUploadResponse,
+  type InferenceModel,
   type LoginRequest,
   type LoginResponse,
+  type NotificationItem,
+  type NotificationPayload,
   type PaginatedResponse,
+  type ReviewIssue,
   type PolygonCollection,
   type PolygonDeleteResponse,
   type PolygonFeature,
@@ -28,6 +32,7 @@ import {
   type UpdatePolygonRequest,
   type UpdateTaskRequest,
   type User,
+  type UserBrief,
   type Version,
 } from '../types/api';
 
@@ -95,6 +100,7 @@ export const tasksApi = {
         keyword: params.keyword || undefined,
         mine: params.mine ? true : undefined,
         sort: params.sort ?? 'created_at_desc',
+        assigned: params.assigned ? true : undefined,
       },
     });
     return data;
@@ -229,6 +235,11 @@ export const imagesApi = {
  * - POST /api/v1/tasks/{id}/cancel
  */
 export const inferenceApi = {
+  async getModel(): Promise<InferenceModel> {
+    const { data } = await apiClient.get<InferenceModel>('/inference/model');
+    return data;
+  },
+
   async start(
     taskId: string,
     payload?: StartInferenceRequest,
@@ -596,6 +607,15 @@ export const usersApi = {
     return data;
   },
 
+  /** [扩展] 任务分配下拉用：活跃成员列表（所有已登录角色可见）。 */
+  async pickable(): Promise<UserBrief[]> {
+    if (USE_MOCK) {
+      return DEMO_USERS.map(({ id, username }) => ({ id, username }));
+    }
+    const { data } = await apiClient.get<UserBrief[]>('/users/pickable');
+    return data;
+  },
+
   async update(
     userId: string,
     payload: { role?: User['role']; is_active?: boolean },
@@ -604,6 +624,126 @@ export const usersApi = {
       return mockDb.updateUser(userId, payload, getCurrentUserOrThrow());
     }
     const { data } = await apiClient.patch<User>(`/users/${userId}`, payload);
+    return data;
+  },
+};
+
+/** [扩展] 站内通知（契约 §4.9）：收件箱 + WebSocket 实时通道。 */
+export const notificationsApi = {
+  async list(): Promise<NotificationItem[]> {
+    if (USE_MOCK) {
+      return [];
+    }
+    const { data } = await apiClient.get<NotificationItem[]>('/notifications');
+    return data;
+  },
+
+  async markRead(id: string): Promise<void> {
+    if (USE_MOCK) return;
+    await apiClient.post(`/notifications/${id}/read`);
+  },
+
+  async markAllRead(): Promise<void> {
+    if (USE_MOCK) return;
+    await apiClient.post('/notifications/read-all');
+  },
+
+  /**
+   * 通知长连接：{unread, items}（items 为最近未读）。断开/异常时返回 null，
+   * 调用方自行退回 HTTP 轮询。返回的清理函数会先置关闭标记，避免误触发 onFallback。
+   */
+  connectWs(
+    onPayload: (payload: NotificationPayload) => void,
+    onFallback: () => void,
+  ): (() => void) | null {
+    if (USE_MOCK || typeof window === 'undefined') {
+      return null;
+    }
+    const token = getStoredAccessToken();
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const wsUrl = `${protocol}//${window.location.host}/api/v1/ws/notifications${
+      token ? `?token=${encodeURIComponent(token)}` : ''
+    }`;
+
+    let closed = false;
+    try {
+      const ws = new WebSocket(wsUrl);
+      ws.onmessage = (evt) => {
+        try {
+          onPayload(JSON.parse(String(evt.data)) as NotificationPayload);
+        } catch {
+          // 忽略坏消息
+        }
+      };
+      ws.onerror = () => {
+        if (!closed) onFallback();
+      };
+      ws.onclose = () => {
+        if (!closed) onFallback();
+      };
+      return () => {
+        closed = true;
+        if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+          ws.close();
+        }
+      };
+    } catch {
+      onFallback();
+      return null;
+    }
+  },
+};
+
+/** [扩展] 图斑级审核问题（契约 §4.10）。 */
+export const issuesApi = {
+  async list(taskId: string, opts?: { status?: string }): Promise<ReviewIssue[]> {
+    if (USE_MOCK) {
+      return [];
+    }
+    const { data } = await apiClient.get<ReviewIssue[]>(`/tasks/${taskId}/issues`, {
+      params: { status: opts?.status || undefined },
+    });
+    return data;
+  },
+
+  async create(
+    taskId: string,
+    payload: {
+      feature_id?: string | null;
+      point: [number, number];
+      category: string;
+      comment: string;
+      blocking?: boolean;
+    },
+  ): Promise<ReviewIssue> {
+    if (USE_MOCK) {
+      throw new Error('演示模式不支持审核问题，请连接真实后端');
+    }
+    const { data } = await apiClient.post<ReviewIssue>(`/tasks/${taskId}/issues`, payload);
+    return data;
+  },
+
+  async fix(issueId: string, note: string): Promise<ReviewIssue> {
+    if (USE_MOCK) {
+      throw new Error('演示模式不支持审核问题，请连接真实后端');
+    }
+    const { data } = await apiClient.post<ReviewIssue>(`/issues/${issueId}/fix`, { note });
+    return data;
+  },
+
+  async resolve(issueId: string, action: 'confirm' | 'return'): Promise<ReviewIssue> {
+    if (USE_MOCK) {
+      throw new Error('演示模式不支持审核问题，请连接真实后端');
+    }
+    const { data } = await apiClient.post<ReviewIssue>(`/issues/${issueId}/resolve`, { action });
+    return data;
+  },
+
+  async cancel(issueId: string): Promise<ReviewIssue> {
+    if (USE_MOCK) {
+      throw new Error('演示模式不支持审核问题，请连接真实后端');
+    }
+    const { data } = await apiClient.post<ReviewIssue>(`/issues/${issueId}/cancel`);
     return data;
   },
 };

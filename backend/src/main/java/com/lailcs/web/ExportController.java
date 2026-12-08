@@ -1,5 +1,6 @@
 package com.lailcs.web;
 
+import com.lailcs.common.ApiException;
 import com.lailcs.common.TaskState;
 import com.lailcs.domain.Rows.TaskRow;
 import com.lailcs.dto.StatsDtos.ReportOut;
@@ -7,6 +8,7 @@ import com.lailcs.dto.StatsDtos.ReportRequest;
 import com.lailcs.repo.PolygonRepository;
 import com.lailcs.security.AuthPrincipal;
 import com.lailcs.security.CurrentUser;
+import com.lailcs.service.DeliveryPackageService;
 import com.lailcs.service.ExportService;
 import com.lailcs.service.ReportService;
 import com.lailcs.service.TaskService;
@@ -26,8 +28,10 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.List;
+import java.util.Arrays;
+import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
 /** 契约 §4.7：导出三格式 + PDF 报告。 */
 @RestController
@@ -38,13 +42,33 @@ public class ExportController {
     private final ReportService reports;
     private final PolygonRepository polygons;
     private final TaskService tasks;
+    private final DeliveryPackageService delivery;
 
     public ExportController(ExportService export, ReportService reports,
-                            PolygonRepository polygons, TaskService tasks) {
+                            PolygonRepository polygons, TaskService tasks, DeliveryPackageService delivery) {
         this.export = export;
         this.reports = reports;
         this.polygons = polygons;
         this.tasks = tasks;
+        this.delivery = delivery;
+    }
+
+    @GetMapping("/delivery")
+    public ResponseEntity<Resource> delivery(@CurrentUser AuthPrincipal principal, @PathVariable UUID taskId,
+                                            @RequestParam(required = false) Integer version,
+                                            @RequestParam(defaultValue = "working_copy") String mode) {
+        var result = delivery.build(principal, taskId, version, mode);
+        return ResponseEntity.ok()
+                .contentType(MediaType.parseMediaType(result.mediaType()))
+                .header("Content-Disposition", ExportService.contentDisposition(result.filename()))
+                .body(new ByteArrayResource(result.body()));
+    }
+
+    @GetMapping("/delivery/preflight")
+    public DeliveryPackageService.Preflight deliveryPreflight(@CurrentUser AuthPrincipal principal,
+                                                              @PathVariable UUID taskId,
+                                                              @RequestParam(required = false) Integer version) {
+        return delivery.preflight(principal, taskId, version);
     }
 
     @GetMapping("/export")
@@ -56,12 +80,11 @@ public class ExportController {
                                            @RequestParam(required = false) String bbox,
                                            @RequestParam(required = false) String ids) {
         TaskRow task = tasks.getForView(principal, taskId);
-        TaskState.ensureAction(task, "read_result");
-        int v = version == null ? task.currentVersion() : version;
-        var rows = polygons.listByVersion(taskId, v, parseBbox(bbox), null);
-        if (ids != null && !ids.isBlank()) {
-            var wanted = java.util.Arrays.stream(ids.split(",")).map(String::trim).filter(s -> !s.isEmpty())
-                    .map(UUID::fromString).toList();
+        int v = TaskState.resolveReadableVersion(task, version);
+        var box = parseBbox(bbox);
+        var wanted = parseIds(ids);
+        var rows = polygons.listByVersion(taskId, v, box, null);
+        if (wanted != null) {
             rows = rows.stream().filter(r -> wanted.contains(r.featureId())).toList();
         }
         ExportService.ExportResult result = export.export(format, task.name(), v, rows, crs);
@@ -114,14 +137,33 @@ public class ExportController {
         if (text == null || text.isBlank()) {
             return null;
         }
-        String[] parts = text.split(",");
+        String[] parts = text.split(",", -1);
         if (parts.length != 4) {
-            throw com.lailcs.common.ApiException.validationError("bbox 必须是 minLon,minLat,maxLon,maxLat", null);
+            throw ApiException.validationError("bbox 必须是 minLon,minLat,maxLon,maxLat", null);
         }
         double[] box = new double[4];
-        for (int i = 0; i < 4; i++) {
-            box[i] = Double.parseDouble(parts[i].trim());
+        try {
+            for (int i = 0; i < box.length; i++) {
+                box[i] = Double.parseDouble(parts[i].trim());
+                if (!Double.isFinite(box[i])) {
+                    throw ApiException.validationError("bbox 必须包含有限坐标", null);
+                }
+            }
+        } catch (NumberFormatException e) {
+            throw ApiException.validationError("bbox 不是合法的数字", null);
         }
         return box;
+    }
+
+    private Set<UUID> parseIds(String text) {
+        if (text == null || text.isBlank()) {
+            return null;
+        }
+        try {
+            return Arrays.stream(text.split(",")).map(String::trim).filter(s -> !s.isEmpty())
+                    .map(UUID::fromString).collect(Collectors.toSet());
+        } catch (IllegalArgumentException e) {
+            throw ApiException.validationError("ids 里有非法的 UUID", null);
+        }
     }
 }

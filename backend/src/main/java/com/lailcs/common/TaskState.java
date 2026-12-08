@@ -59,6 +59,18 @@ FAILED, Set.of(INFERRING, PENDING, REVIEWING),
         ensureAction(task.status(), action);
     }
 
+    /** 已进入编辑状态的空底板可读为 v0，已有成果后从 v1 起读。 */
+    public static int resolveReadableVersion(TaskRow task, Integer requestedVersion) {
+        ensureAction(task, "read_result");
+        int current = task.currentVersion();
+        int version = requestedVersion == null ? current : requestedVersion;
+        int first = current == 0 ? 0 : 1;
+        if (version < first || version > current) {
+            throw ApiException.validationError("请选择任务已有的成果版本", null);
+        }
+        return version;
+    }
+
     /** 状态流转是否合法。 */
     public static boolean canTransition(String from, String to) {
         Set<String> next = TRANSITIONS.get(from);

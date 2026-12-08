@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { GeoJSON, Polygon, Polyline, CircleMarker, Pane } from 'react-leaflet';
 import { imagesApi } from '../api/endpoints';
 import { surveyTools } from '../api/surveyTools';
-import { canViewTaskPolygons, isTaskOwner, LAND_COVER_MAP } from '../constants/landCover';
+import { canViewTaskPolygons, isTaskParticipant, LAND_COVER_MAP } from '../constants/landCover';
 import { useAuthStore } from '../stores/authStore';
 import { SurveyMap } from '../components/SurveyMap';
 import { area, mainButton, panel, toolButton, VersionSelect } from '../components/SurveyControls';
@@ -31,7 +31,7 @@ export function SurveyQualityPanel({ task }: { task: Task }) {
   const images = useQuery({ queryKey: ['images', task.id], queryFn: () => imagesApi.list(task.id) });
   const saved = boundary.data;
   const revision = saved?.revision ?? 0;
-  const canEdit = user?.role === 'surveyor' && isTaskOwner(task, user) && task.status !== 'done' && task.status !== 'inferring' && task.image_count > 0;
+  const canEdit = user?.role === 'surveyor' && isTaskParticipant(task, user) && task.status !== 'done' && task.status !== 'inferring' && task.image_count > 0;
   const hasResults = canViewTaskPolygons(task) && version > 0;
   const parcels = useQuery({
     queryKey: ['snapshot', task.id, version],

@@ -8,6 +8,7 @@ import com.lailcs.dto.TaskDtos.TaskOut;
 import com.lailcs.security.AuthPrincipal;
 import com.lailcs.security.CurrentUser;
 import com.lailcs.service.InferenceService;
+import com.lailcs.service.LandCoverModelService;
 import com.lailcs.service.TaskService;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -28,10 +29,12 @@ public class InferenceController {
 
     private final InferenceService inference;
     private final TaskService tasks;
+    private final LandCoverModelService models;
 
-    public InferenceController(InferenceService inference, TaskService tasks) {
+    public InferenceController(InferenceService inference, TaskService tasks, LandCoverModelService models) {
         this.inference = inference;
         this.tasks = tasks;
+        this.models = models;
     }
 
     /**
@@ -43,7 +46,8 @@ public class InferenceController {
                                                @PathVariable UUID taskId,
                                                @RequestBody(required = false) InferStart body) {
         InferStart req = body == null ? new InferStart(null, null, null) : body;
-        InferAccepted accepted = inference.start(principal, taskId, req.model(),
+        tasks.getForEdit(principal, taskId, true);
+        InferAccepted accepted = inference.start(principal, taskId, models.resolve(req.model()),
                 Boolean.TRUE.equals(req.tta()), req.imageIds());
         // 用 (taskId, batchId) 入队；batchId 从第一条 inference 拿
         if (!accepted.inferenceIds().isEmpty()) {

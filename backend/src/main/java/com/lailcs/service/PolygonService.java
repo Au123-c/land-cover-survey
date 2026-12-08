@@ -198,7 +198,7 @@ public class PolygonService {
     }
 
     /** JTS 几何 → GeoJSON 节点（写出时保留 7 位小数，与 DB 查询精度一致）。 */
-    private JsonNode geometryOf(Geometry geom) {
+    JsonNode geometryOf(Geometry geom) {
         try {
             String text = new GeometryJSON(7).toString(geom);
             return json.readTree(text);

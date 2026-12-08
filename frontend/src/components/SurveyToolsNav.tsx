@@ -1,5 +1,5 @@
 import { NavLink } from 'react-router-dom';
-import { FileText, GitCompareArrows, ScanLine } from 'lucide-react';
+import { Archive, FileText, GitCompareArrows, ScanLine } from 'lucide-react';
 import { useUiStore } from '../stores/uiStore';
 import { canViewTaskPolygons } from '../constants/landCover';
 import type { Task } from '../types/api';
@@ -10,6 +10,7 @@ export function SurveyToolsNav({ task }: { task: Task }) {
     { path: 'quality', label: en ? 'Survey area & checks' : '调查范围与质检', icon: ScanLine },
     { path: 'versions', label: en ? 'Compare versions' : '版本对比', icon: GitCompareArrows },
     { path: 'report', label: en ? 'Survey report' : '调查报告', icon: FileText },
+    { path: 'delivery', label: en ? 'Import & delivery' : '导入与交付', icon: Archive },
   ];
   return <nav aria-label={en ? 'Survey tools' : '调查工具'} className="flex flex-wrap gap-2">
     {items.filter((item) => item.path === 'quality' ? task.image_count > 0 : canViewTaskPolygons(task)).map(({ path, label, icon: Icon }) =>

@@ -54,6 +54,11 @@ public class DbInitializer implements ApplicationRunner {
             }
         }
         runScript("db/03-survey-areas.sql");
+        runScript("db/04-notifications.sql");
+        runScript("db/05-review-issues.sql");
+        runScript("db/06-field-checks.sql");
+        runScript("db/07-monitoring.sql");
+        runScript("db/08-field-dispatch.sql");
     }
 
     private boolean schemaReady() {

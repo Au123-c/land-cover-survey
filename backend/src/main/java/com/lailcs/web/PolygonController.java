@@ -1,5 +1,6 @@
 package com.lailcs.web;
 
+import com.lailcs.common.TaskState;
 import com.lailcs.domain.Rows.TaskRow;
 import com.lailcs.dto.PolygonDtos.PolygonCollection;
 import com.lailcs.dto.PolygonDtos.PolygonCreate;
@@ -8,10 +9,12 @@ import com.lailcs.dto.PolygonDtos.PolygonUpdate;
 import com.lailcs.dto.PolygonDtos.PolygonWriteResult;
 import com.lailcs.security.AuthPrincipal;
 import com.lailcs.security.CurrentUser;
+import com.lailcs.service.ParcelImportService;
 import com.lailcs.service.PolygonService;
 import com.lailcs.service.TaskService;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -21,6 +24,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.multipart.MultipartFile;
 
 import java.util.Arrays;
 import java.util.List;
@@ -32,10 +36,22 @@ public class PolygonController {
 
     private final PolygonService polygons;
     private final TaskService tasks;
+    private final ParcelImportService imports;
 
-    public PolygonController(PolygonService polygons, TaskService tasks) {
+    public PolygonController(PolygonService polygons, TaskService tasks, ParcelImportService imports) {
         this.polygons = polygons;
         this.tasks = tasks;
+        this.imports = imports;
+    }
+
+    @PostMapping(value = "/api/v1/tasks/{taskId}/polygon-import", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public ParcelImportService.ImportResult importPolygons(@CurrentUser AuthPrincipal principal,
+                                                            @PathVariable UUID taskId,
+                                                            @RequestParam("base_version") int baseVersion,
+                                                            @RequestParam(name = "default_class", defaultValue = "0") int defaultClass,
+                                                            @RequestParam(name = "dry_run", defaultValue = "true") boolean dryRun,
+                                                            @RequestParam MultipartFile file) {
+        return imports.importFile(principal, taskId, baseVersion, defaultClass, dryRun, file);
     }
 
     @GetMapping("/api/v1/tasks/{taskId}/polygons")
@@ -45,8 +61,7 @@ public class PolygonController {
                                   @RequestParam(required = false) String bbox,
                                   @RequestParam(name = "class_ids", required = false) String classIds) {
         TaskRow task = tasks.getForView(principal, taskId);
-        com.lailcs.common.TaskState.ensureAction(task, "read_result");
-        int v = version == null ? task.currentVersion() : version;
+        int v = TaskState.resolveReadableVersion(task, version);
         return polygons.list(taskId, v, parseBbox(bbox), parseClassIds(classIds));
     }
 

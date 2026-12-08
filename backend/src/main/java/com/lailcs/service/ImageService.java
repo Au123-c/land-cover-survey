@@ -22,6 +22,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
 
 import javax.imageio.ImageIO;
+import javax.imageio.stream.FileImageInputStream;
 import java.awt.image.BufferedImage;
 import java.awt.image.Raster;
 import java.io.File;
@@ -64,7 +65,7 @@ public class ImageService {
     }
 
     /** GeoTIFF 元数据。 */
-    public record Meta(int width, int height, String crs, double resolutionM,
+    public record Meta(int width, int height, String crs, double nativeResolution,
                        double minLon, double minLat, double maxLon, double maxLat,
                        int patchesCount, String capturedAt) {
     }
@@ -77,7 +78,7 @@ public class ImageService {
         List<Double> bbox = r.minLon() == null ? null
                 : List.of(r.minLon(), r.minLat(), r.maxLon(), r.maxLat());
         return new ImageOut(r.id(), r.taskId(), r.filename(), r.sizeBytes(), r.width(), r.height(),
-                r.crs(), r.resolutionM(), bbox, r.patchesCount(), r.capturedAt(),
+                r.crs(), ImageResolution.metersPerPixel(r), bbox, r.patchesCount(), r.capturedAt(),
                 previewUrl(r.id()), r.createdAt());
     }
 
@@ -147,7 +148,7 @@ public class ImageService {
                         + meta.minLon() + " " + meta.minLat() + "))";
                 images.insert(imageId, taskId, safeName, target.toString(),
                         preview == null ? null : preview.toString(), file.getSize(),
-                        meta.width(), meta.height(), meta.crs(), meta.resolutionM(),
+                        meta.width(), meta.height(), meta.crs(), meta.nativeResolution(),
                         wkt, meta.patchesCount(), meta.capturedAt());
                 uploaded.add(toImageOut(images.findById(imageId).orElseThrow()));
             } catch (ApiException e) {
@@ -222,8 +223,10 @@ public class ImageService {
     public Meta readMeta(File file) {
         GeoTiffReader reader = null;
         GridCoverage2D coverage = null;
+        FileImageInputStream input = null;
         try {
-            reader = new GeoTiffReader(file);
+            input = new FileImageInputStream(file);
+            reader = new GeoTiffReader(input);
             coverage = reader.read(null);
             CoordinateReferenceSystem crs = coverage.getCoordinateReferenceSystem();
             if (crs == null) {
@@ -252,8 +255,6 @@ public class ImageService {
         } catch (Exception e) {
             throw new ApiException(400, "IMAGE_FORMAT_INVALID", "无法解析该 GeoTIFF：" + e.getMessage());
         } finally {
-            // GeoTools 的 GridCoverage2D 会持有底层文件通道：只 dispose reader 在 Windows 上仍会锁住 .tif，
-            // 导致随后的 DELETE /images/{id} 删文件抛 FileSystemException（UploadIT 抓到的真实缺陷）。
             if (coverage != null) {
                 try {
                     coverage.dispose(true);
@@ -261,9 +262,7 @@ public class ImageService {
                     // 释放失败不影响元数据结果
                 }
             }
-            if (reader != null) {
-                reader.dispose();
-            }
+            closeTiff(reader, input);
         }
     }
 
@@ -272,8 +271,10 @@ public class ImageService {
         GeoTiffReader reader = null;
         GridCoverage2D coverage = null;
         GridCoverage2D warped = null;
+        FileImageInputStream input = null;
         try {
-            reader = new GeoTiffReader(src);
+            input = new FileImageInputStream(src);
+            reader = new GeoTiffReader(input);
             coverage = reader.read(null);
             warped = coverage;
             try {
@@ -362,8 +363,24 @@ public class ImageService {
                     // ignore
                 }
             }
+            closeTiff(reader, input);
+        }
+    }
+
+    private void closeTiff(GeoTiffReader reader, FileImageInputStream input) {
+        // Keep the stream open until the lazy coverages and reader have both been disposed.
+        // GeoTiffReader(File) can leave its internally owned handle open on Windows.
+        try {
             if (reader != null) {
                 reader.dispose();
+            }
+        } finally {
+            if (input != null) {
+                try {
+                    input.close();
+                } catch (IOException e) {
+                    log.debug("关闭 GeoTIFF 文件流时发生异常", e);
+                }
             }
         }
     }

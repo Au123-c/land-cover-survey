@@ -51,4 +51,18 @@ public final class Rows {
     public record ReviewRow(int version, String action, String comment, OffsetDateTime createdAt,
                             UUID userId, String username) {
     }
+
+    /** notifications 表。 */
+    public record NotificationRow(UUID id, UUID userId, UUID taskId, String type, String message,
+                                  boolean read, OffsetDateTime createdAt) {
+    }
+
+    /** review_issues 表（图斑级审核问题）。 */
+    public record ReviewIssueRow(UUID id, UUID taskId, UUID featureId, double lng, double lat,
+                                 int version, String category, String comment, String status,
+                                 boolean blocking, String fixNote, Integer fixedVersion,
+                                 UUID raisedById, String raisedBy, OffsetDateTime raisedAt,
+                                 UUID fixedById, String fixedBy, OffsetDateTime fixedAt,
+                                 UUID resolvedById, String resolvedBy, OffsetDateTime resolvedAt) {
+    }
 }

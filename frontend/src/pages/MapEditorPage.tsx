@@ -61,6 +61,7 @@ import { useUndoStore, type UndoOperation } from '../stores/undoStore';
 import { useToastStore } from '../stores/toastStore';
 import { useUiStore } from '../stores/uiStore';
 import { BrandLogo } from '../components/BrandLogo';
+import { ReviewIssuesPanel } from '../components/ReviewIssuesPanel';
 import { ThemeLangControls } from '../components/ThemeLangControls';
 import {
   BASEMAP_OPTIONS,
@@ -72,6 +73,7 @@ import {
 import { MiniStatsChart } from '../components/map/MiniStatsChart';
 import { NewPolygonDialog, ReviewActionDialog } from '../components/map/MapDialogs';
 import { PrecisionSlider } from '../components/map/PrecisionSlider';
+import { formatImageResolution } from '../utils/geo';
 
 const DEFAULT_FALLBACK_BBOX: BBox = [120.0082, 30.3668, 120.0252, 30.3792];
 
@@ -932,7 +934,7 @@ export function MapEditorPage() {
                   />
                   {imagesQuery.data?.items[0] && (
                     <div className="text-[10.5px] font-mono-tabular text-[#64748B] leading-relaxed">
-                      {imagesQuery.data.items[0].crs} · {imagesQuery.data.items[0].resolution_m}m/px
+                      {imagesQuery.data.items[0].crs} · {formatImageResolution(imagesQuery.data.items[0].resolution_m)}
                       · {imagesQuery.data.items[0].width}×{imagesQuery.data.items[0].height}
                       {USE_MOCK ? ' · 演示正射图' : ''}
                     </div>
@@ -1104,6 +1106,28 @@ export function MapEditorPage() {
                     })}
                   </div>
                 )}
+              </section>
+
+              {/* Section 4: 图斑级审核问题（[扩展] 契约 §4.10） */}
+              <section className="p-3.5 space-y-2.5 border-t border-[#EDF1F5]">
+                <div className="text-[11px] font-medium text-[#64748B]">审核问题整改</div>
+                <ReviewIssuesPanel
+                  taskId={taskId}
+                  mode="edit"
+                  selectedFeature={selectedFeature}
+                  cursorLngLat={cursorLngLat}
+                  onLocate={(issue) => {
+                    const target = issue.feature_id
+                      ? allFeatures.find((f) => f.id === issue.feature_id)
+                      : null;
+                    if (target) {
+                      setSelectedId(target.id);
+                      mapCmdRef.current?.focusPolygon(target);
+                    } else {
+                      mapCmdRef.current?.focusPoint(issue.point[0], issue.point[1]);
+                    }
+                  }}
+                />
               </section>
             </div>
           </div>

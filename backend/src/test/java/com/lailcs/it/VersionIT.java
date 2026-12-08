@@ -48,6 +48,65 @@ class VersionIT extends IntegrationTestBase {
     }
 
     @Test
+    @DisplayName("图斑、统计和导出共用版本范围，并保留空底板及历史快照")
+    void resultReadsRequireExistingVersion() {
+        String base = "/api/v1/tasks/" + taskId;
+        List<String> routes = List.of("/polygons", "/stats", "/export");
+        for (String route : routes) {
+            var empty = readResult(base + route);
+            assertEquals(0, empty.path("version").asInt(-1), route);
+            assertEquals(empty, readResult(base + route + "?version=0"), route);
+        }
+        assertEquals(0, readResult(base + "/polygons").path("features").size());
+        assertEquals(0.0, readResult(base + "/stats").path("total_area_m2").asDouble(-1));
+        assertEquals(0, readResult(base + "/export").path("features").size());
+
+        var firstPolygon = createPolygon(2, SQUARE, 0).path("feature").path("id").asText();
+        createPolygon(4, SQUARE2, 1);
+        String unrelated = login(SURVEYOR, PWD);
+        for (String route : routes) {
+            var history = readResult(base + route + "?version=1");
+            assertEquals(1, history.path("version").asInt(-1), route);
+            var current = readResult(base + route);
+            assertEquals(2, current.path("version").asInt(-1), route);
+            assertEquals(current, readResult(base + route + "?version=2"), route);
+            for (int invalid : new int[]{-1, 0, 999}) {
+                var rejected = get(base + route + "?version=" + invalid, token);
+                assertEquals(422, rejected.getStatusCode().value(), rejected.getBody());
+                assertEquals("VALIDATION_ERROR", parse(rejected.getBody()).path("code").asText());
+            }
+            assertEquals(404, get(base + route + "?version=999", unrelated).getStatusCode().value());
+        }
+        assertEquals(1, readResult(base + "/polygons?version=1").path("features").size());
+        assertEquals(2, readResult(base + "/polygons").path("features").size());
+        assertEquals(0, readResult(base + "/stats?version=1").path("items").get(3).path("polygon_count").asInt(-1));
+        assertEquals(1, readResult(base + "/stats").path("items").get(3).path("polygon_count").asInt(-1));
+        assertEquals(2, readResult(base + "/export?version=1").path("features").get(0)
+                .path("properties").path("cls_id").asInt());
+        assertEquals(2, readResult(base + "/export").path("features").size());
+        assertEquals(422, get(base + "/export?format=kml&version=999", token).getStatusCode().value());
+        var selected = readResult(base + "/export?bbox=119.9,29.9,120.015,30.015&ids=" + firstPolygon).path("features");
+        assertEquals(1, selected.size());
+        assertEquals(firstPolygon, selected.get(0).path("id").asText());
+    }
+
+    @Test
+    @DisplayName("直接导出的范围坐标或选中图斑 ID 格式错误时返回 422")
+    void exportRejectsMalformedFilters() {
+        for (String query : List.of("bbox=119,30,west,31", "bbox=119,30,NaN,31", "ids=invalid-uuid")) {
+            var rejected = get("/api/v1/tasks/" + taskId + "/export?" + query, token);
+            assertEquals(422, rejected.getStatusCode().value(), rejected.getBody());
+            assertEquals("VALIDATION_ERROR", parse(rejected.getBody()).path("code").asText());
+        }
+    }
+
+    private JsonNode readResult(String path) {
+        var response = get(path, token);
+        assertEquals(200, response.getStatusCode().value(), response.getBody());
+        return parse(response.getBody());
+    }
+
+    @Test
     @DisplayName("新建图斑：v1，source=manual，confidence=null，affected_ids 含新 id")
     void create() {
         JsonNode created = createPolygon(2, SQUARE, 0);

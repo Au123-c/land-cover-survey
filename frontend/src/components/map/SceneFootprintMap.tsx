@@ -8,7 +8,7 @@ import {
   useMap,
 } from 'react-leaflet';
 import type { BBox, ImageItem } from '../../types/api';
-import { bboxCenterLatLng, bboxToLeafletBounds } from '../../utils/geo';
+import { bboxCenterLatLng, bboxToLeafletBounds, formatImageResolution } from '../../utils/geo';
 
 interface SceneFootprintMapProps {
   images: ImageItem[];
@@ -125,7 +125,7 @@ export function SceneFootprintMap({
                     #{idx + 1} {img.filename}
                   </div>
                   <div className="font-mono">
-                    {img.crs} · {img.resolution_m.toFixed(2)} m/px
+                    {img.crs} · {formatImageResolution(img.resolution_m)}
                   </div>
                 </div>
               </Tooltip>

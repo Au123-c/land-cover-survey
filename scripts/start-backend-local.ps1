@@ -1,5 +1,6 @@
 param(
     [string]$RuntimeDir = '',
+    [ValidateSet('pixel', 'mock', 'hrnet')][string]$ModelVariant = 'pixel',
     [switch]$DatabaseOnly
 )
 
@@ -136,7 +137,9 @@ $env:JWT_SECRET = Get-LocalSecret (Join-Path $runtime 'jwt-secret')
 $env:INTERNAL_TOKEN = Get-LocalSecret (Join-Path $runtime 'internal-token')
 $env:INFERENCE_URL = 'http://127.0.0.1:8001'
 $env:BACKEND_INTERNAL_URL = 'http://127.0.0.1:8000'
-$env:MODEL_VARIANT = 'mock'
+$env:MODEL_VARIANT = $ModelVariant
+$env:LAND_COVER_MODEL_PATH = Join-Path $project 'models/hrnet-w32-loveda.onnx'
+$env:BUILDING_MODEL_PATH = Join-Path $project 'models/hd-net-whu.onnx'
 $env:DATA_DIR = (New-Item -ItemType Directory -Path (Join-Path $runtime 'data') -Force).FullName
 $env:UPLOAD_DIR = Join-Path $env:DATA_DIR 'uploads'
 $env:PREVIEW_DIR = Join-Path $env:DATA_DIR 'previews'
@@ -159,4 +162,5 @@ $workerLog = Join-Path $runtime 'worker.log'
 Wait-LocalService 'worker' $worker { Select-String -LiteralPath $workerLog -SimpleMatch 'Started LailcsApplication' -Quiet }
 
 Write-Output 'Backend ready at http://127.0.0.1:8000/api/v1'
-Write-Output 'Inference ready at http://127.0.0.1:8001/infer/health (mock)'
+Write-Output ("Inference ready at http://127.0.0.1:8001/infer/health (" +
+    (Invoke-RestMethod -Uri 'http://127.0.0.1:8001/infer/health' -TimeoutSec 3).model_variant + ")")

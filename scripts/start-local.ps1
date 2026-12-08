@@ -1,10 +1,15 @@
 param(
     [string]$RuntimeDir = '',
+    [ValidateSet('pixel', 'mock', 'hrnet')][string]$ModelVariant = 'pixel',
     [switch]$NoOpen
 )
 
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
+if (!$PSBoundParameters.ContainsKey('ModelVariant') -and
+    (Test-Path -LiteralPath (Join-Path $project 'models/hrnet-w32-loveda.onnx') -PathType Leaf)) {
+    $ModelVariant = 'hrnet'
+}
 $frontend = Join-Path $project 'frontend'
 $backendLauncher = Join-Path $PSScriptRoot 'start-backend-local.ps1'
 $frontendUrl = 'http://127.0.0.1:3000/'
@@ -84,7 +89,13 @@ if (!$RuntimeDir) {
         (Join-Path $project 'inference/target/lailcs-inference.jar')
     )
     if (@($nativeFiles | Where-Object { !(Test-Path -LiteralPath $_ -PathType Leaf) }).Count) {
-        & (Join-Path $PSScriptRoot 'start-compose.ps1') -NoOpen:$NoOpen
+        $oldVariant = $env:MODEL_VARIANT
+        try {
+            if ($PSBoundParameters.ContainsKey('ModelVariant') -or $ModelVariant -eq 'hrnet') { $env:MODEL_VARIANT = $ModelVariant }
+            & (Join-Path $PSScriptRoot 'start-compose.ps1') -NoOpen:$NoOpen
+        } finally {
+            $env:MODEL_VARIANT = $oldVariant
+        }
         return
     }
 }
@@ -122,7 +133,7 @@ try {
     }
 
     # Use a child PowerShell so backend credentials do not go into Vite's environment.
-    & powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $backendLauncher -RuntimeDir $runtime
+    & powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $backendLauncher -RuntimeDir $runtime -ModelVariant $ModelVariant
     if ($LASTEXITCODE -ne 0) { throw "The local backend could not start. Check its logs in $runtime." }
 
     $startedFrontend = !$process

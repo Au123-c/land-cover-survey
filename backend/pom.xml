@@ -177,6 +177,11 @@
                     <include>01-tables.sql</include>
                     <include>02-procedures.sql</include>
                     <include>03-survey-areas.sql</include>
+                    <include>04-notifications.sql</include>
+                    <include>05-review-issues.sql</include>
+                    <include>06-field-checks.sql</include>
+                    <include>07-monitoring.sql</include>
+                    <include>08-field-dispatch.sql</include>
                 </includes>
             </resource>
         </resources>

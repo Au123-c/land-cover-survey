@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
+import { BuildingStatsPanel } from '../components/BuildingStatsPanel';
 import { SurveyToolsNav } from '../components/SurveyToolsNav';
 import { useQueries, useQuery } from '@tanstack/react-query';
 import * as echarts from 'echarts';
@@ -128,10 +129,18 @@ export function AreaStatsPage() {
     [analyzableTasks, selectedTaskId],
   );
 
+  const requestedTask = useQuery({
+    queryKey: ['task', routeTaskId],
+    queryFn: () => tasksApi.get(routeTaskId!),
+    enabled: !USE_MOCK && Boolean(routeTaskId && user),
+  });
+  const buildingTask = routeTaskId ? requestedTask.data ?? (activeTask?.id === routeTaskId ? activeTask : null) : activeTask;
+  const useLandCoverTask = Boolean(activeTask && (USE_MOCK || !routeTaskId || routeTaskId === activeTask.id));
+
   const statsQuery = useQuery({
     queryKey: ['stats', activeTask?.id, activeTask?.current_version, 'full-page'],
     queryFn: () => statsApi.get(activeTask!.id),
-    enabled: Boolean(activeTask),
+    enabled: useLandCoverTask,
   });
 
   const compareQueries = useQueries({
@@ -614,7 +623,7 @@ export function AreaStatsPage() {
       </div>
 
       {/* Empty state if user has no segmented tasks */}
-      {!tasksQuery.isLoading && analyzableTasks.length === 0 && (
+      {!tasksQuery.isLoading && analyzableTasks.length === 0 && (USE_MOCK || !routeTaskId) && (
         <div className="rounded border border-slate-200 bg-white px-6 py-14 text-center">
           <PieChart className="mx-auto mb-3 h-8 w-8 text-slate-400" />
           <p className="text-[15px] font-medium text-slate-800">{t('no_stats_tasks')}</p>
@@ -642,7 +651,7 @@ export function AreaStatsPage() {
       )}
 
       {/* Single-area analysis */}
-      {viewMode === 'single' && activeTask && (
+      {viewMode === 'single' && useLandCoverTask && activeTask && (
         <div className="space-y-5">
           {/* Task selector bar */}
           <div className="flex flex-wrap items-center justify-between gap-3 rounded border border-slate-200 bg-white px-4 py-3">
@@ -1074,6 +1083,13 @@ export function AreaStatsPage() {
             </section>
           </div>
         </div>
+      )}
+
+      {!USE_MOCK && viewMode === 'single' && (
+        buildingTask ? <BuildingStatsPanel task={buildingTask} />
+          : routeTaskId && <p role={requestedTask.isError ? 'alert' : 'status'} className="text-sm text-slate-700">
+            {requestedTask.error?.message ?? (lang === 'en' ? 'Loading the selected task…' : '正在读取所选任务…')}
+          </p>
       )}
 
       {/* Cross-area comparison view */}

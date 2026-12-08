@@ -35,8 +35,8 @@ public class StatsController {
                         @RequestParam(required = false) String bbox,
                         @RequestParam(required = false) String ids) {
         TaskRow task = tasks.getForView(principal, taskId);
-        TaskState.ensureAction(task, "read_result");
-        return stats.get(taskId, version, parseBbox(bbox), parseIds(ids));
+        int selected = TaskState.resolveReadableVersion(task, version);
+        return stats.get(taskId, selected, parseBbox(bbox), parseIds(ids));
     }
 
     private double[] parseBbox(String text) {

@@ -18,6 +18,7 @@ import {
   Layers,
   LogOut,
   Maximize2,
+  MessageSquareWarning,
   Minus,
   MoreHorizontal,
   Plus,
@@ -49,6 +50,7 @@ import { useAuthStore } from '../stores/authStore';
 import { useToastStore } from '../stores/toastStore';
 import { useUiStore } from '../stores/uiStore';
 import { BrandLogo } from '../components/BrandLogo';
+import { ReviewIssuesPanel } from '../components/ReviewIssuesPanel';
 import { ThemeLangControls } from '../components/ThemeLangControls';
 import {
   BASEMAP_OPTIONS,
@@ -117,7 +119,7 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
   const [rightOpen, setRightOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 1140 : true,
   );
-  const [rightTab, setRightTab] = useState<'verdict' | 'stats' | 'changes'>('verdict');
+  const [rightTab, setRightTab] = useState<'verdict' | 'stats' | 'changes' | 'issues'>('verdict');
   const [changesFilter, setChangesFilter] = useState<'all' | 'edits'>('edits');
   const [exportingFormat, setExportingFormat] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -1139,6 +1141,11 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                           : t('tab_changes'),
                       Icon: History,
                     },
+                    {
+                      id: 'issues' as const,
+                      label: '审核问题',
+                      Icon: MessageSquareWarning,
+                    },
                   ] as const
                 ).map(({ id, label, Icon }) => {
                   const active = rightTab === id;
@@ -1549,6 +1556,27 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
             )}
 
             {/* TAB 2: Area Statistics */}
+            {rightTab === 'issues' && (
+              <div className="flex-1 overflow-y-auto gis-scroll p-4 text-xs">
+                <ReviewIssuesPanel
+                  taskId={taskId}
+                  mode="review"
+                  selectedFeature={selectedFeature}
+                  cursorLngLat={cursorLngLat}
+                  onLocate={(issue) => {
+                    const target = issue.feature_id
+                      ? allFeatures.find((f) => f.id === issue.feature_id)
+                      : null;
+                    if (target) {
+                      mapCmdRef.current?.focusPolygon(target);
+                    } else {
+                      mapCmdRef.current?.focusPoint(issue.point[0], issue.point[1]);
+                    }
+                  }}
+                />
+              </div>
+            )}
+
             {rightTab === 'stats' && (
               <div className="flex-1 overflow-y-auto gis-scroll p-3.5 space-y-3.5 text-xs">
                 <div className="flex items-center gap-1 p-0.5 bg-[#E9EEF3] rounded">

@@ -2,6 +2,7 @@ package com.lailcs.web;
 
 import com.lailcs.domain.Rows.UserRow;
 import com.lailcs.dto.AuthDtos.PageResult;
+import com.lailcs.dto.AuthDtos.UserBrief;
 import com.lailcs.dto.AuthDtos.UserOut;
 import com.lailcs.dto.AuthDtos.UserPatch;
 import com.lailcs.repo.UserRepository;
@@ -41,6 +42,12 @@ public class UserController {
         int p = Math.max(1, page);
         List<UserOut> items = users.page((p - 1) * size, size).stream().map(AuthService::toUserOut).toList();
         return new PageResult<>(items, users.count(), p, size);
+    }
+
+    /** [扩展] 任务分配下拉用：任何已登录用户都能看活跃成员列表。 */
+    @GetMapping("/pickable")
+    public List<UserBrief> pickable(@CurrentUser AuthPrincipal principal) {
+        return users.activeUsers().stream().map(u -> new UserBrief(u.id(), u.username())).toList();
     }
 
     /** 只能停用别人 —— 停用自己会让当前会话立刻失效（契约要求 422）。 */

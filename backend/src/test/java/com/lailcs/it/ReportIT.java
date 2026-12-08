@@ -1,6 +1,7 @@
 package com.lailcs.it;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.lowagie.text.pdf.PdfReader;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -82,6 +83,12 @@ class ReportIT extends IntegrationTestBase {
                 .matcher(raw).find(), "中文 CFF 字体须完整嵌入，以保留调查报告的汉字笔画");
         // 地图截图：一页里至少有一个图像 XObject
         assertTrue(raw.contains("/Subtype /Image") || raw.contains("/Subtype/Image"), "PDF 必须包含地图截图");
+        PdfReader reader = new PdfReader(pdf.getBody());
+        try {
+            assertEquals(1, reader.getNumberOfPages(), "带地图的单影像报告应保留一整页分类表");
+        } finally {
+            reader.close();
+        }
     }
 
     @Test
