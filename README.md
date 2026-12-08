@@ -6,16 +6,20 @@
 
 ## 小组成员首次启动
 
-准备 Git 和支持 `docker compose up --wait` 的 Docker Compose v2。Windows 可使用 Docker Desktop 的 Linux 容器模式。首次构建需要下载基础镜像及 npm、Maven 依赖。每名成员在自己的电脑上启动时，任务和上传的影像分别保存在各自的 Docker 数据卷中。
+### Windows
 
-1. 在当前仓库的 **Code → HTTPS** 复制地址，执行 `git clone <复制的地址>`。打开克隆出的项目根目录，确认能看到 `docker-compose.yml`。
-2. Windows PowerShell 执行 `Copy-Item .env.example .env`；macOS 或 Linux 执行 `cp .env.example .env`。在本机的 `.env` 填写数据库密码 `DB_PASSWORD`、至少 32 个 ASCII 字符的随机签名密钥 `JWT_SECRET`，以及独立的随机内部令牌 `INTERNAL_TOKEN`。保留这些值供本机后续重启使用。`.env` 由 Git 忽略。
-3. Windows 执行 `.\start.bat`；macOS 或 Linux 执行 `bash start.sh`。脚本调用 Compose 构建并启动 db、redis、backend、worker、inference、frontend 六个服务；空库由后端初始化。已有任务随数据卷保留。
-4. 浏览器打开 [软件课设](http://127.0.0.1:3000)。首次体验可选“注册调查员”。审核与归档使用初始化的演示账号，三个角色的初始登录信息见 [SeedConfig.java](backend/src/main/java/com/lailcs/config/SeedConfig.java)。
+1. 安装并打开 **Docker Desktop**，等左下角显示引擎已运行。项目使用 Linux 容器，PostGIS、Redis、Java 和前端依赖由 Docker 准备。[Docker Desktop 官方安装说明](https://docs.docker.com/desktop/setup/install/windows-install/)
+2. 在本仓库点绿色 **Code → Download ZIP**，右键 ZIP 选择 **全部解压**。打开解压后能看到 `docker-compose.yml` 的文件夹。用 Git 的同学也可以克隆仓库。
+3. 双击 **`start.bat`**。首次启动需要联网下载和构建，保留窗口直到提示“软件课设已就绪”。脚本会生成本机专用配置，启动六个服务，在首页、数据库和推理服务就绪后打开浏览器。新下载的副本双击 `start-local.cmd` 也会进入这套流程。
+4. 用调查员账号 **`surveyor1`**、密码 **`123456`** 登录。点“新建调查任务”，上传仓库 `测试数据` 里的 `.tif`，即可查看地图、绘图、分析和导出。打开本机页面后可将它收藏。[打开本机软件课设](http://127.0.0.1:3000/)
 
-默认部署仅监听本机。成功启动后可用 `docker compose ps` 查看服务，或检查 [后端健康状态](http://127.0.0.1:8000/api/v1/health) 和 [推理服务健康状态](http://127.0.0.1:8001/infer/health)。如有错误，在项目根目录执行 `docker compose logs --tail 100 backend worker inference frontend`。端口 3000、8000、8001、5432、6379 需可用。停止时执行 `docker compose down`，下次启动会使用原数据卷。
+已有 Git 副本可先在项目目录运行 `git pull --ff-only`。通过 ZIP 更新的同学，若已有 Docker 任务，应将原项目的 `.env` 复制到新目录再启动，以复用原数据库的登录配置。保管好此文件，每台电脑首次部署都会生成自己的密钥。原部署电脑拥有完整原生运行环境时，`start-local.cmd` 仍可启动原生服务。
 
-项目原部署电脑也可以继续使用 `start-local.cmd`。这个入口依赖该电脑已有的 PostgreSQL/PostGIS、Redis、打包产物和 `.local-runtime` 运行目录。小组成员初次克隆请使用上面的 Compose 入口。
+### macOS 或 Linux
+
+安装支持 `docker compose up --wait` 的 Docker Compose v2。解压或克隆仓库，在项目根目录执行 `cp .env.example .env`。填写独立的随机值 `DB_PASSWORD`、`JWT_SECRET`、`INTERNAL_TOKEN`，其中 `JWT_SECRET` 至少 32 个 ASCII 字符。执行 `bash start.sh`，然后打开本机页面。安装了 PowerShell 7 的成员也可执行 `pwsh ./scripts/start-compose.ps1 -NoOpen` 自动完成配置并检查服务。
+
+每位成员的任务和影像保存在自己电脑的 Docker 数据卷。停止服务可在项目目录执行 `docker compose down`，再次运行启动脚本可继续工作。默认使用的本机端口为 3000、8000、8001、5432、6379。可用 `docker compose ps -a` 查看服务状态，或通过 `docker compose logs --tail 80` 查看启动失败的原因。[经前端访问数据库健康检查](http://127.0.0.1:3000/api/v1/health/db) · [推理服务健康检查](http://127.0.0.1:8001/infer/health)
 
 ## 用样片验收
 
@@ -23,6 +27,8 @@
 2. 进度完成后进入地图编辑，修改一块图斑的类别，保存，查看更新后的版本与面积。
 3. 提交审核后以审核员登录，在审核工作台批准；管理员在归档中查看对应任务。
 4. 在统计页下载 CSV 或 PNG。CSV 可用 WPS 表格查看，GeoJSON、KML 或 Shapefile 可用 GIS 工具查看。
+
+另有 [五张蒙特雷湾测试航片](测试数据/蒙特雷湾测试航片/)。01、02 为相邻农田，可放入同一个任务检查拼接处的田界。03 可练习建筑和道路编辑，04 可练习湿地覆盖质检，05 可练习海岸线勾绘与分类面积导出。[场景预览和测试步骤](测试数据/蒙特雷湾测试航片/使用说明.txt)
 
 ### 人工调查、质检与交付
 

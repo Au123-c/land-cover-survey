@@ -76,6 +76,17 @@ if (!(Test-Path -LiteralPath $backendLauncher -PathType Leaf)) {
 }
 if (!$RuntimeDir) {
     $RuntimeDir = & (Join-Path $PSScriptRoot 'get-local-runtime.ps1')
+    $nativeFiles = @(
+        (Join-Path $RuntimeDir 'postgres/bin/postgres.exe')
+        (Join-Path $RuntimeDir 'postgres/share/extension/postgis.control')
+        (Join-Path $RuntimeDir 'redis/redis-server.exe')
+        (Join-Path $project 'backend/target/lailcs-backend.jar')
+        (Join-Path $project 'inference/target/lailcs-inference.jar')
+    )
+    if (@($nativeFiles | Where-Object { !(Test-Path -LiteralPath $_ -PathType Leaf) }).Count) {
+        & (Join-Path $PSScriptRoot 'start-compose.ps1') -NoOpen:$NoOpen
+        return
+    }
 }
 if (!(Test-Path -LiteralPath $RuntimeDir -PathType Container)) {
     throw "The local service runtime directory is missing at $RuntimeDir."

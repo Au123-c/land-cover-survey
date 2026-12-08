@@ -30,6 +30,7 @@ models/*.pth
 *.geotiff
 *.tif
 !/测试数据/Davis-USGS-NAIP.tif
+!/测试数据/蒙特雷湾测试航片/*.tif
 
 # IDE
 .idea/

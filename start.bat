@@ -1,14 +1,6 @@
 @echo off
 setlocal
-pushd "%~dp0" || exit /b 1
-docker compose version >nul 2>nul
-if errorlevel 1 (
-    echo Docker Compose v2 is required. See README.md.
-    popd
-    exit /b 1
-)
-docker compose up -d --build --wait
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\start-compose.ps1" %*
 set "result=%ERRORLEVEL%"
-if "%result%"=="0" echo Open http://127.0.0.1:3000/ in your browser.
-popd
+if not "%result%"=="0" if /i not "%~1"=="-NoOpen" pause
 exit /b %result%
