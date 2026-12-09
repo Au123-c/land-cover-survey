@@ -50,8 +50,8 @@ export const surveyTools = {
   async restore(id: string, target: number, base: number, reason: string) {
     return (await apiClient.post<{version: number}>(taskPath(id) + '/versions/' + target + '/restore', { base_version: base, reason })).data;
   },
-  async createReport(id: string, version: number, mapSnapshot?: string) {
-    return (await apiClient.post<Report>(taskPath(id) + '/report', { version, map_snapshot: mapSnapshot })).data;
+  async createReport(id: string, version: number, includeMap: boolean) {
+    return (await apiClient.post<Report>(taskPath(id) + '/report', { version, include_map: includeMap })).data;
   },
   async reportStatus(id: string, reportId: string) {
     return (await apiClient.get<Report>(taskPath(id) + '/report/' + reportId)).data;

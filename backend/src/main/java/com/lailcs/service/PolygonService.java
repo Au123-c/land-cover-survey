@@ -4,10 +4,14 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fasterxml.jackson.databind.node.TextNode;
+import com.fasterxml.jackson.databind.util.RawValue;
 import com.lailcs.common.ApiException;
 import com.lailcs.common.Classes;
 import com.lailcs.config.AppProperties;
 import com.lailcs.dto.AuthDtos.UserBrief;
+import com.lailcs.dto.PolygonDtos.BatchWriteResult;
+import com.lailcs.dto.PolygonDtos.PolygonBatch;
 import com.lailcs.dto.PolygonDtos.PolygonCollection;
 import com.lailcs.dto.PolygonDtos.PolygonCreate;
 import com.lailcs.dto.PolygonDtos.PolygonDeleteResult;
@@ -60,8 +64,24 @@ public class PolygonService {
 
     /** 查询某版本的全部有效图斑（可选 bbox / 类别过滤）。 */
     public PolygonCollection list(UUID taskId, int version, double[] bbox, List<Integer> classIds) {
+        return list(taskId, version, bbox, classIds, 0, 0);
+    }
+
+    /**
+     * 列表查询（支持简化与截断）。
+     *
+     * @param simplifyMeters 简化容差（米）；&gt; 0 时下发简化后的几何，面积仍由数据库按原始几何算
+     * @param limit          最多返回条数；≤ 0 表示不限（导出、报告这类必须全量的场景传 0）
+     */
+    public PolygonCollection list(UUID taskId, int version, double[] bbox, List<Integer> classIds,
+                                  double simplifyMeters, int limit) {
+        return list(taskId, version, bbox, classIds, simplifyMeters, limit, null);
+    }
+
+    public PolygonCollection list(UUID taskId, int version, double[] bbox, List<Integer> classIds,
+                                  double simplifyMeters, int limit, UUID imageId) {
         List<PolygonFeature> features = new ArrayList<>();
-        for (FeatureRow row : polygons.listByVersion(taskId, version, bbox, classIds)) {
+        for (FeatureRow row : polygons.listByVersion(taskId, version, bbox, classIds, simplifyMeters, limit, imageId)) {
             features.add(toFeature(row, version));
         }
         return PolygonCollection.of(taskId, version, features);
@@ -69,6 +89,58 @@ public class PolygonService {
 
     public PolygonFeature one(UUID featureId, int version) {
         return polygons.findCurrent(featureId).map(r -> toFeature(r, version)).orElse(null);
+    }
+
+    /**
+     * 批量赋类 / 批量删除：一次 {@code sp_commit_version} 落成一个版本。
+     *
+     * <p>为什么必须批量：逐块 PATCH 会让 500 个图斑产生 500 个版本、500 次快照复制，
+     * 版本列表直接就废了；而且每块都要重新校验 base_version，前端得串行等 500 次往返。
+     * 这里把 N 个 op 放在同一个 ops 数组里，由存储过程在一个事务里完成
+     * （乐观锁只校验一次 base_version），affected_ids 汇总返回。</p>
+     */
+    @Transactional
+    public BatchWriteResult batch(UUID taskId, PolygonBatch body, UUID userId) {
+        if (body.featureIds() == null || body.featureIds().isEmpty()) {
+            throw ApiException.validationError("feature_ids 不能为空", null);
+        }
+        if (body.featureIds().size() > 2000) {
+            throw ApiException.validationError("一次最多处理 2000 个图斑", null);
+        }
+        boolean delete = "delete".equals(body.action());
+        if (!delete && body.classId() == null) {
+            throw ApiException.validationError("批量赋类必须提供 class_id", null);
+        }
+        List<String> ids = body.featureIds().stream().distinct().map(UUID::toString).toList();
+        List<ObjectNode> ops = new ArrayList<>(ids.size());
+        for (String id : ids) {
+            ObjectNode op = json.createObjectNode();
+            if (delete) {
+                op.put("op", "delete");
+                op.put("feature_id", id);
+                op.put("reason", body.reason() == null ? "批量删除" : body.reason());
+            } else {
+                op.put("op", "update");
+                op.put("feature_id", id);
+                op.put("class_id", body.classId());
+                op.put("clip", false);
+                if (body.reason() != null) {
+                    op.put("reason", body.reason());
+                }
+            }
+            ops.add(op);
+        }
+        String changeType = delete ? "delete" : "update";
+        String log = body.reason() != null && !body.reason().isBlank()
+                ? body.reason() : (delete ? "批量删除 " + ids.size() + " 个图斑" : "批量赋类 " + ids.size() + " 个图斑");
+        PolygonRepository.CommitResult result = commit(taskId, body.baseVersion(), changeType, log, userId, ops);
+        List<PolygonFeature> features = new ArrayList<>();
+        if (!delete) {
+            for (String id : ids) {
+                polygons.findCurrent(UUID.fromString(id)).map(r -> toFeature(r, result.version())).ifPresent(features::add);
+            }
+        }
+        return new BatchWriteResult(result.version(), ids.size(), result.affectedIds(), features);
     }
 
     /** 新建图斑：ops=[{op:create,...}]，source 固定 manual、confidence 为 null。 */
@@ -81,7 +153,8 @@ public class PolygonService {
         op.put("op", "create");
         op.put("feature_id", featureId.toString());
         op.put("class_id", body.classId());
-        op.set("geometry", geometryOf(geom));
+        if (body.imageId() != null) op.put("image_id", body.imageId().toString());
+        op.set("geometry", geometryNode(geom));
         if (body.reason() != null) {
             op.put("reason", body.reason());
         }
@@ -108,7 +181,7 @@ public class PolygonService {
             op.put("class_id", body.classId());
         }
         if (body.geometry() != null) {
-            op.set("geometry", geometryOf(validate(body.geometry())));
+            op.set("geometry", geometryNode(validate(body.geometry())));
         }
         if (body.reason() != null) {
             op.put("reason", body.reason());
@@ -197,27 +270,39 @@ public class PolygonService {
         throw ApiException.geometryInvalid("只支持面要素");
     }
 
-    /** JTS 几何 → GeoJSON 节点（写出时保留 7 位小数，与 DB 查询精度一致）。 */
-    JsonNode geometryOf(Geometry geom) {
+    /**
+     * JTS 几何 → GeoJSON 节点。仅供需要 JsonNode 的调用方（如地块导入）使用；
+     * 列表查询走 {@link RawValue}、写库 ops 走 {@link TextNode}，都不经过这里。
+     */
+    public JsonNode geometryOf(Geometry geom) {
         try {
-            String text = new GeometryJSON(7).toString(geom);
-            return json.readTree(text);
+            return json.readTree(new GeometryJSON(7).toString(geom));
+        } catch (Exception e) {
+            throw ApiException.geometryInvalid("几何序列化失败");
+        }
+    }
+
+    /**
+     * JTS 几何 → GeoJSON 文本（保留 7 位小数，与 DB 查询精度一致）。
+     *
+     * <p>写数据库的 ops 走字符串：存储过程读的是 {@code v_op->>'geometry'}，把它当 JSON 文本解析，
+     * 所以这里用 {@link TextNode} 而不是解析成 JsonNode——写路径不必为每次编辑付一次 parse。
+     */
+    private static TextNode geometryNode(Geometry geom) {
+        try {
+            return TextNode.valueOf(new GeometryJSON(7).toString(geom));
         } catch (Exception e) {
             throw ApiException.geometryInvalid("几何序列化失败");
         }
     }
 
     private PolygonFeature toFeature(FeatureRow row, int version) {
-        JsonNode geom;
-        try {
-            geom = json.readTree(row.geomJson());
-        } catch (Exception e) {
-            throw ApiException.internalError();
-        }
+        // 直接透传 DB 里的 GeoJSON 文本（RawValue 写出时是原始 JSON，不会被二次转义）
+        Object geom = new RawValue(row.geomJson());
         UserBrief modBy = row.modById() == null ? null : new UserBrief(row.modById(), row.modByUsername());
         PolygonProps props = new PolygonProps(row.featureId(), row.classId(), row.confidence(), row.source(),
                 row.areaM2(), Math.round(row.areaM2() * Classes.MU_PER_M2 * 10000.0) / 10000.0,
-                version, row.validFrom(), modBy, row.modifiedAt(), row.reason());
+                version, row.validFrom(), modBy, row.modifiedAt(), row.reason(), row.imageId());
         return PolygonFeature.of(row.featureId(), geom, props);
     }
 

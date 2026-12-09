@@ -9,6 +9,10 @@ export interface MonitoringCaseSummary {
   baseline_task_name: string;
   comparison_task_id: string;
   comparison_task_name: string;
+  baseline_image_id?: string | null;
+  baseline_image_name?: string | null;
+  comparison_image_id?: string | null;
+  comparison_image_name?: string | null;
   baseline_version: number;
   comparison_version: number;
   baseline_scope_revision: number;
@@ -26,7 +30,8 @@ export interface MonitoringCase {
 
 export type MonitoringCaseInput = Pick<MonitoringCaseSummary,
   'title' | 'baseline_task_id' | 'comparison_task_id' | 'baseline_version' | 'comparison_version'
-    | 'baseline_scope_revision' | 'comparison_scope_revision' | 'min_area_m2'>;
+    | 'baseline_scope_revision' | 'comparison_scope_revision' | 'min_area_m2'
+    | 'baseline_image_id' | 'comparison_image_id'>;
 
 const path = '/land-changes/cases';
 export const monitoring = {

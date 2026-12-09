@@ -7,14 +7,14 @@ import {
   ChevronLeft,
   ChevronRight,
   Eraser,
-  Eye,
-  EyeOff,
   History,
   Layers,
+  ListChecks,
   LogOut,
   Maximize2,
   MoreHorizontal,
   MousePointer2,
+  MousePointerSquareDashed,
   Move,
   PenTool,
   Plus,
@@ -27,8 +27,7 @@ import {
   AlertTriangle,
   BarChart3,
   FileSearch,
-  Trash2,
-  Crosshair,
+  Undo2,
 } from 'lucide-react';
 import {
   imagesApi,
@@ -57,14 +56,14 @@ import {
 } from '../types/api';
 import { useI18n } from '../i18n/translations';
 import { useAuthStore } from '../stores/authStore';
+import { useInvalidateTaskWorkspace } from '../hooks/useTaskWorkspace';
+import { useEditorDraft } from '../hooks/useEditorDraft';
 import { useUndoStore, type UndoOperation } from '../stores/undoStore';
 import { useToastStore } from '../stores/toastStore';
 import { useUiStore } from '../stores/uiStore';
 import { BrandLogo } from '../components/BrandLogo';
-import { ReviewIssuesPanel } from '../components/ReviewIssuesPanel';
 import { ThemeLangControls } from '../components/ThemeLangControls';
 import {
-  BASEMAP_OPTIONS,
   GisMapCanvas,
   type BasemapId,
   type MapCommandHandle,
@@ -72,26 +71,38 @@ import {
 } from '../components/map/GisMapCanvas';
 import { MiniStatsChart } from '../components/map/MiniStatsChart';
 import { NewPolygonDialog, ReviewActionDialog } from '../components/map/MapDialogs';
-import { PrecisionSlider } from '../components/map/PrecisionSlider';
-import { formatImageResolution } from '../utils/geo';
+import { InputDialog } from '../components/ui/InputDialog';
+import { EmptyState } from '../components/ui/EmptyState';
+import { EditorModifyCard } from '../components/editor/EditorModifyCard';
+import { EditorLayersPanel } from '../components/editor/EditorLayersPanel';
+import { geometryIntersectsBBox, countVertices } from '../utils/geo';
+import { formatMonthDayTime } from '../utils/format';
 
 const DEFAULT_FALLBACK_BBOX: BBox = [120.0082, 30.3668, 120.0252, 30.3792];
 
-function formatTimeShort(iso: string): string {
-  return iso.slice(5, 16).replace('T', ' ');
-}
+/** 与后端 PolygonService.batch 的上限保持一致，超限请求会被 422 拒绝 */
+const BATCH_MAX = 2000;
+// 顶部操作条（h-12 = 48px）高度：弹窗让出这段，撤销/重做/提交审核保持可见可点。
+const TOP_BAR_HEIGHT = 48;
 
 export function MapEditorPage() {
   const { id: taskId = 't-2026-yuhang-01' } = useParams<{ id: string }>();
+  const [params] = useSearchParams();
+  const imageId = USE_MOCK ? undefined : params.get('imageId') || undefined;
+  return <MapWorkspace key={taskId + ':' + (imageId ?? 'all')} taskId={taskId} imageId={imageId} />;
+}
+
+function MapWorkspace({ taskId, imageId }: { taskId: string; imageId?: string }) {
+  const undoKey = imageId ? taskId + ':' + imageId : taskId;
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const user = useAuthStore((s) => s.user);
   const logout = useAuthStore((s) => s.logout);
   const pushToast = useToastStore((s) => s.push);
   const theme = useUiStore((s) => s.theme);
-  const { t, statusLabel } = useI18n();
+  const { t, statusLabel, lang } = useI18n();
 
-  const undoBucket = useUndoStore((s) => s.byTask[taskId]);
+  const undoBucket = useUndoStore((s) => s.byTask[undoKey]);
   const pushUndo = useUndoStore((s) => s.push);
   const popUndo = useUndoStore((s) => s.popUndo);
   const pushRedo = useUndoStore((s) => s.pushRedo);
@@ -113,7 +124,7 @@ export function MapEditorPage() {
   const [devMenuOpen, setDevMenuOpen] = useState(false);
 
   // Map & GIS tool state (Satellite imagery as primary reference map)
-  const [search] = useSearchParams();
+  const [search, setSearch] = useSearchParams();
   const [toolMode, setToolMode] = useState<MapToolMode>(() => search.get('tool') === 'draw' ? 'draw' : 'select');
   const [basemap, setBasemap] = useState<BasemapId>('satellite');
   const [showOrtho, setShowOrtho] = useState(false);
@@ -133,9 +144,9 @@ export function MapEditorPage() {
   const [viewportBBox, setViewportBBox] = useState<BBox | null>(null);
   const [statsScope, setStatsScope] = useState<'task' | 'bbox' | 'ids'>('task');
 
-  // Draft class edit in right panel
-  const [draftClassId, setDraftClassId] = useState<ClassId>(2);
-  const [draftReason, setDraftReason] = useState('');
+  // 编辑草稿：几何（顶点/平移）与类别都先落在本地，点「保存修改」时一次提交。
+  // 这样一次编辑只生成一个版本、一条审计，版本历史里能读到"为什么改"。
+  // 状态本身收在 useEditorDraft 里（见选中图斑之后），这里只留注释。
 
   // Dialogs & conflict banner
   const [pendingDrawGeom, setPendingDrawGeom] = useState<Polygon | MultiPolygon | null>(null);
@@ -145,6 +156,32 @@ export function MapEditorPage() {
   const [conflictMessage, setConflictMessage] = useState<string | null>(null);
   const [imagePreviews, setImagePreviews] = useState<Record<string, string>>({});
   const [undoBusy, setUndoBusy] = useState(false);
+
+  // 批量编辑：一次事务提交多个图斑，故用集合维护勾选；版本号单独存，
+  // 是为了在 query 重新拉取完成前，后续写操作也能拿到刚推进的 base_version。
+  const [version, setVersion] = useState<number | null>(null);
+  const [batchMode, setBatchMode] = useState(false);
+  const [batchIds, setBatchIds] = useState<Set<string>>(() => new Set<string>());
+  const [batchClassId, setBatchClassId] = useState<ClassId>(2);
+  // 批量删除要填原因：用可聚焦的 Modal 替代 window.prompt（浏览器弹窗不可样式化、会拦截焦点、也会被安全策略挡）。
+  const [batchDeleteOpen, setBatchDeleteOpen] = useState(false);
+  // 批量提交后保留一条"可撤销"记录：记住提交前的版本号，回退时以它为基准再生成新版本。
+  // 只保留最近一次，因为连续批量之后"撤销到哪"已经说不清，宁可只退一步也别给错觉。
+  const [lastBatch, setLastBatch] = useState<{
+    action: 'classify' | 'delete';
+    count: number;
+    versionBefore: number;
+    versionAfter: number;
+  } | null>(null);
+  // 缩得太远时只拉抽稀几何：2 米容差在 z<15 的屏幕上肉眼无差别，但能把传输量砍掉一个量级。
+  const polygonSimplify = mapZoom < 15 ? 2 : 0;
+  // 顶点编辑是"重"操作：Geoman 会为每个顶点生成一个可拖拽的 DOM 手柄，
+  // AI 分割出的图斑常有几百到上万个顶点，一选中就全部建出来会把主线程拖死。
+  // 所以默认只对 ≤400 顶点的图斑自动开启，超出的必须用户显式点"开启顶点编辑"。
+  // 用 auto/on/off 三态，是为了让用户能对大图斑"强行开"、也能对小图斑"关掉"。
+  const [vertexEditOverride, setVertexEditOverride] = useState<'auto' | 'on' | 'off'>('auto');
+
+
 
   // Close dev dropdown on outside click
   useEffect(() => {
@@ -166,7 +203,7 @@ export function MapEditorPage() {
 
   const task = taskQuery.data ?? null;
   const viewAllowed = task ? canViewTaskPolygons(task) : false;
-  const editAllowed = task ? canEditTaskPolygons(task, user) : false;
+
   const submitAllowed = task ? canSubmitTaskReview(task, user) : false;
   const reviewAllowed = task ? canReviewTask(task, user) : false;
 
@@ -176,24 +213,34 @@ export function MapEditorPage() {
     enabled: Boolean(task && user),
   });
 
+  const sceneImages = useMemo(() => {
+    const images = imagesQuery.data?.items ?? [];
+    return imageId ? images.filter((image) => image.id === imageId) : images;
+  }, [imagesQuery.data, imageId]);
+  const activeImage = imageId ? sceneImages[0] : undefined;
   const polygonsQuery = useQuery({
-    queryKey: ['task-polygons', taskId, user?.id],
-    queryFn: () => polygonsApi.list(taskId),
+    queryKey: ['task-polygons', taskId, user?.id, imageId, polygonSimplify],
+    queryFn: () =>
+      polygonsApi.list(taskId, { image_id: imageId, simplify: polygonSimplify }),
     enabled: Boolean(viewAllowed && user),
   });
 
+  const editAllowed = Boolean(task && canEditTaskPolygons(task, user) &&
+    (!imageId || (activeImage && polygonsQuery.isSuccess)));
   const statsQuery = useQuery({
     queryKey: [
       'task-stats',
       taskId,
       user?.id,
       task?.current_version,
+      imageId,
       statsScope,
       statsScope === 'bbox' ? viewportBBox : null,
       statsScope === 'ids' ? selectedId : null,
     ],
     queryFn: () =>
       statsApi.get(taskId, {
+        image_id: imageId,
         bbox: statsScope === 'bbox' && viewportBBox ? viewportBBox : undefined,
         ids: statsScope === 'ids' && selectedId ? [selectedId] : undefined,
       }),
@@ -206,45 +253,55 @@ export function MapEditorPage() {
     enabled: Boolean(task && user),
   });
 
-  // Load synthetic or blob preview URLs for images
   useEffect(() => {
-    const items = imagesQuery.data?.items ?? [];
-    if (items.length === 0) return;
     let cancelled = false;
-    Promise.all(
-      items.map(async (img) => {
-        const url = await imagesApi.getPreviewUrl(img);
-        return [img.id, url] as const;
-      }),
-    ).then((entries) => {
-      if (cancelled) return;
-      const next: Record<string, string> = {};
-      let hasRealUploadedBlob = false;
-      entries.forEach(([id, url]) => {
-        next[id] = url;
-        if (url.startsWith('blob:')) hasRealUploadedBlob = true;
-      });
-      setImagePreviews(next);
-      if (hasRealUploadedBlob) {
-        setShowOrtho(true);
-      }
-    });
+    const ownedUrls: string[] = [];
+    for (const image of sceneImages) {
+      void imagesApi.getPreviewUrl(image).then((url) => {
+        if (cancelled) {
+          if (url.startsWith('blob:')) URL.revokeObjectURL(url);
+          return;
+        }
+        if (url.startsWith('blob:')) ownedUrls.push(url);
+        setImagePreviews((old) => ({ ...old, [image.id]: url }));
+        if (url.startsWith('blob:')) setShowOrtho(true);
+      }, () => {});
+    }
     return () => {
       cancelled = true;
+      ownedUrls.forEach((url) => URL.revokeObjectURL(url));
     };
-  }, [imagesQuery.data]);
+  }, [sceneImages]);
 
   const allFeatures = polygonsQuery.data?.features ?? [];
-  const baseVersion = task?.current_version ?? polygonsQuery.data?.version ?? 0;
+  const serverVersion = task?.current_version ?? polygonsQuery.data?.version ?? 0;
+  // 服务端版本变化（手动刷新、他人提交）后同步到本地；写操作返回的版本可能更大，取大值防止回退
+  const baseVersion = Math.max(serverVersion, version ?? 0);
+  useEffect(() => {
+    setVersion(serverVersion);
+  }, [serverVersion]);
 
-  // Derived filtered features for map display
+  // Derived filtered features for map display.
+  // 视口裁剪很关键：调到 Z18 时只看得见十几块，但任务里有 159 块（甚至更多），
+  // 全量渲染会让每次重建都创建上百个 SVG 图层，拖动和悬停明显掉帧。
   const filteredFeatures = useMemo(() => {
     return allFeatures.filter((f) => {
       if (!visibleClasses.has(f.properties.class_id)) return false;
       if (onlyManual && f.properties.source !== 'manual') return false;
+      if (viewportBBox && !geometryIntersectsBBox(f.geometry, viewportBBox)) return false;
       return true;
     });
-  }, [allFeatures, visibleClasses, onlyManual]);
+  }, [allFeatures, visibleClasses, onlyManual, viewportBBox]);
+
+  const classFilteredCount = useMemo(
+    () =>
+      allFeatures.filter((f) => {
+        if (!visibleClasses.has(f.properties.class_id)) return false;
+        if (onlyManual && f.properties.source !== 'manual') return false;
+        return true;
+      }).length,
+    [allFeatures, visibleClasses, onlyManual],
+  );
 
   const classCounts = useMemo(() => {
     const map = new Map<ClassId, number>();
@@ -268,31 +325,123 @@ export function MapEditorPage() {
     [allFeatures, selectedId],
   );
 
+  const selectedVertexCount = useMemo(
+    () => (selectedFeature ? countVertices(selectedFeature.geometry) : 0),
+    [selectedFeature],
+  );
+
+  // 草稿状态、脏标记、默认原因自动带出都收在 hook 里，页面只消费结果。
+  const draft = useEditorDraft(selectedFeature);
+  const {
+    draftClassId,
+    draftReason,
+    draftGeometry,
+    draftGeometryCause,
+    geometryDirty,
+    classDirty,
+    suggestion: draftSuggestion,
+    selectClass: setDraftClassId,
+    setReason: setDraftReason,
+    applyGeometry: applyDraftGeometry,
+  } = draft;
+  const draftDirty = draft.dirty;
+
+  // 离开守卫：批量勾选、待确认的新多边形、审核弹窗、未保存的编辑草稿
+  // 都是"还没落地"的状态。关标签/刷新走 beforeunload；站内跳转（导航栏、返回列表）
+  // 在捕获阶段拦一次，否则用户勾了 50 个图斑、或改了边界没点保存，一页辛苦全没了。
+  const hasPendingWork =
+    (batchMode && batchIds.size > 0) ||
+    Boolean(pendingDrawGeom) ||
+    Boolean(reviewDialogMode) ||
+    batchDeleteOpen ||
+    draftDirty;
+
+  useEffect(() => {
+    if (!hasPendingWork) return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [hasPendingWork]);
+
+  useEffect(() => {
+    if (!hasPendingWork) return;
+    const onClickCapture = (event: MouseEvent) => {
+      const anchor = (event.target as HTMLElement | null)?.closest('a[href]');
+      if (!anchor) return;
+      const href = anchor.getAttribute('href') ?? '';
+      if (!href || href.startsWith('#') || href.startsWith('javascript:')) return;
+      if (
+        window.confirm(
+          '还有未保存的修改、未确认的批量选择或正在编辑的图斑，离开后不会保留，确定离开？',
+        )
+      )
+        return;
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    document.addEventListener('click', onClickCapture, true);
+    return () => document.removeEventListener('click', onClickCapture, true);
+  }, [hasPendingWork]);
+
+  // 切换选中图斑时回到默认策略：小图斑直接可编辑，大图斑先关着等用户确认。
+  useEffect(() => {
+    setVertexEditOverride('auto');
+  }, [selectedId]);
+
+  const vertexEditThreshold = 400;
+  const vertexEditEnabled =
+    !!selectedFeature &&
+    (vertexEditOverride === 'on' ||
+      (vertexEditOverride === 'auto' && selectedVertexCount <= vertexEditThreshold));
+
+  // 带 ?perf=1 时在状态条上显示帧率和顶点数，用来验证"卡"到底是渲染还是网络。
+  const perfEnabled = useMemo(
+    () => new URLSearchParams(window.location.search).get('perf') === '1',
+    [],
+  );
+  const [fps, setFps] = useState(0);
+  useEffect(() => {
+    if (!perfEnabled) return;
+    let raf = 0;
+    let last = performance.now();
+    let frames = 0;
+    const tick = (now: number) => {
+      frames += 1;
+      if (now - last >= 1000) {
+        setFps(Math.round((frames * 1000) / (now - last)));
+        frames = 0;
+        last = now;
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [perfEnabled]);
+
   // Sync inspector draft inputs when selected polygon changes
   useEffect(() => {
-    if (selectedFeature) {
-      setDraftClassId(selectedFeature.properties.class_id);
-      setDraftReason('');
-    }
-  }, [selectedFeature?.id, selectedFeature?.properties.class_id]);
+    // 切换图斑等于换了一个编辑对象：类目跟到新图斑，原因与几何草稿一并清掉。
+    draft.reset(selectedFeature);
+  }, [selectedFeature?.id, selectedFeature?.properties.class_id, draft.reset]);
+
 
   // Reset toolMode to select if permission drops (e.g. role switched or task approved)
   useEffect(() => {
-    if (task && !editAllowed && toolMode !== 'select') {
-      setToolMode('select');
+    if (imageId && (imagesQuery.isPending || polygonsQuery.isPending) && viewAllowed) return;
+    if (task && !editAllowed) {
+      if (toolMode !== 'select') setToolMode('select');
+      // 权限掉落后不允许继续批量提交，直接退出并丢弃选择
+      if (batchMode) {
+        setBatchMode(false);
+        setBatchIds(new Set<string>());
+      }
     }
-  }, [task, editAllowed, toolMode]);
+  }, [task, editAllowed, toolMode, batchMode, imageId, imagesQuery.isPending, polygonsQuery.isPending, viewAllowed]);
 
-  const invalidateTaskWorkspace = useCallback(() => {
-    queryClient.invalidateQueries({ queryKey: ['task', taskId] });
-    queryClient.invalidateQueries({ queryKey: ['task-polygons', taskId] });
-    queryClient.invalidateQueries({ queryKey: ['task-stats', taskId] });
-    queryClient.invalidateQueries({ queryKey: ['task-versions', taskId] });
-    queryClient.invalidateQueries({ queryKey: ['versions', taskId] });
-    queryClient.invalidateQueries({ queryKey: ['polygons', taskId] });
-    queryClient.invalidateQueries({ queryKey: ['stats', taskId] });
-    queryClient.invalidateQueries({ queryKey: ['tasks'] });
-  }, [queryClient, taskId]);
+  const invalidateTaskWorkspace = useInvalidateTaskWorkspace(taskId);
 
   const handleWriteError = useCallback(
     (err: unknown) => {
@@ -316,24 +465,30 @@ export function MapEditorPage() {
       class_id: ClassId;
       geometry: Polygon | MultiPolygon;
       reason: string | null;
-    }) =>
-      polygonsApi.create(taskId, {
+    }) => {
+      if (!USE_MOCK && !imageId && (task?.image_count ?? 0) > 1) {
+        throw new ApiError(422, { code: 'IMAGE_REQUIRED', message: '请先在地图上方选择图斑所属影像，再绘制新图斑。', details: null });
+      }
+      return polygonsApi.create(taskId, {
+        image_id: imageId,
         base_version: baseVersion,
         class_id: vars.class_id,
         geometry: vars.geometry,
         reason: vars.reason,
-      }),
+      });
+    },
     onSuccess: (res) => {
       setConflictMessage(null);
       setPendingDrawGeom(null);
       setSelectedId(res.feature.id);
       setRightTab('attributes');
       setToolMode('select');
-      pushUndo(taskId, {
+      pushUndo(undoKey, {
         type: 'create',
         label: `新增${LAND_COVER_MAP[res.feature.properties.class_id].label}地块`,
         after: {
           id: res.feature.id,
+          image_id: res.feature.properties.image_id,
           class_id: res.feature.properties.class_id,
           geometry: res.feature.geometry,
           reason: res.feature.properties.reason,
@@ -367,18 +522,22 @@ export function MapEditorPage() {
         .then((res) => ({ res, vars })),
     onSuccess: ({ res, vars }) => {
       setConflictMessage(null);
-      setDraftReason('');
-      pushUndo(taskId, {
+      // 保存成功后草稿清零：几何与类别都以服务端返回为准，避免"已保存还显示未保存"。
+      draft.reset(res.feature);
+      pushUndo(undoKey, {
         type: 'update',
         label: vars.label,
+        geometryChanged: Boolean(vars.geometry),
         before: {
           id: vars.before.id,
+          image_id: vars.before.properties.image_id,
           class_id: vars.before.properties.class_id,
           geometry: vars.before.geometry,
           reason: vars.before.properties.reason,
         },
         after: {
           id: res.feature.id,
+          image_id: res.feature.properties.image_id,
           class_id: res.feature.properties.class_id,
           geometry: res.feature.geometry,
           reason: res.feature.properties.reason,
@@ -389,8 +548,9 @@ export function MapEditorPage() {
     },
     onError: (err) => {
       handleWriteError(err);
-      // Reload clean geometry if drag/vertex edit failed on conflict
-      queryClient.invalidateQueries({ queryKey: ['task-polygons', taskId] });
+      // 保存失败不丢草稿：409 冲突时用户刚拖好的顶点还在，重新拉一次数据后可直接重试。
+      // 之前这里清了几何草稿，同事并发提交一次就把手工修边全吃掉。
+      invalidateTaskWorkspace();
     },
   });
 
@@ -402,11 +562,12 @@ export function MapEditorPage() {
       if (selectedId === res.deleted_id) {
         setSelectedId(null);
       }
-      pushUndo(taskId, {
+      pushUndo(undoKey, {
         type: 'delete',
         label: `删除${LAND_COVER_MAP[vars.feature.properties.class_id].label}地块`,
         before: {
           id: vars.feature.id,
+          image_id: vars.feature.properties.image_id,
           class_id: vars.feature.properties.class_id,
           geometry: vars.feature.geometry,
           reason: vars.feature.properties.reason,
@@ -417,6 +578,191 @@ export function MapEditorPage() {
     },
     onError: handleWriteError,
   });
+
+  // 保存一次"修改"：几何（顶点/平移）与类别在同一个 PATCH 里提交，
+  // 后端只升一个版本、只写一条审计，原因也只有一个。
+  const saveDraft = () => {
+    if (!selectedFeature || !draftDirty || updatePolygonMutation.isPending) return;
+    const fromLabel = LAND_COVER_MAP[selectedFeature.properties.class_id].label;
+    const toLabel = LAND_COVER_MAP[draftClassId].label;
+    const parts: string[] = [];
+    if (geometryDirty) {
+      parts.push(draftGeometryCause === 'drag' ? '平移地块边界' : '修正地块顶点边界');
+    }
+    if (classDirty) parts.push(`类别 ${fromLabel} → ${toLabel}`);
+    updatePolygonMutation.mutate({
+      before: selectedFeature,
+      class_id: classDirty ? draftClassId : undefined,
+      geometry: draftGeometry ?? undefined,
+      reason: draftReason.trim() || parts.join('；'),
+      label: parts.join(' · '),
+    });
+  };
+
+  // 放弃草稿：本地状态清空之外，必须重新拉一次几何——
+  // 画布上的图形是 Leaflet 直接改过的，不清掉服务端数据不会自己复原。
+  const discardDraft = useCallback(() => {
+    draft.reset(selectedFeature);
+    invalidateTaskWorkspace();
+  }, [draft.reset, selectedFeature, invalidateTaskWorkspace]);
+
+
+  // 批量编辑：点选切换集合成员；退出时清空，避免下次进入残留上一次的选择
+  const toggleBatchId = (featureId: string) => {
+    setBatchIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(featureId)) next.delete(featureId);
+      else next.add(featureId);
+      return next;
+    });
+  };
+
+  const exitBatchMode = () => {
+    setBatchMode(false);
+    setBatchIds(new Set<string>());
+  };
+
+  const enterBatchMode = () => {
+    // 草稿和批量是两条独立的写入路径：带着未保存的草稿进批量，
+    // 批量提交后画布已被服务端数据刷新，草稿里的旧几何/旧类别再保存一次就会把批量结果覆盖掉。
+    if (draftDirty) {
+      discardDraft();
+      pushToast('info', '已放弃未保存的修改', '批量编辑会整批写库，先放弃草稿避免覆盖批量结果');
+    }
+    // 绘制/擦除模式会和点选抢事件，进入批量时强制回到选择工具
+    setToolMode('select');
+    setSelectedId(null);
+    setBatchIds(new Set<string>());
+    setBatchMode(true);
+    pushToast(
+      'info',
+      '已进入批量编辑',
+      '点击图斑逐个勾选，再在顶部操作条选择"批量赋类"或"批量删除"；Esc 退出',
+    );
+  };
+
+  const batchMutation = useMutation({
+    mutationFn: (vars: {
+      action: 'classify' | 'delete';
+      classId?: ClassId;
+      reason?: string | null;
+    }) =>
+      polygonsApi.batch(taskId, {
+        base_version: baseVersion,
+        action: vars.action,
+        feature_ids: Array.from(batchIds),
+        ...(vars.action === 'classify' && vars.classId !== undefined
+          ? { class_id: vars.classId }
+          : {}),
+        ...(vars.action === 'delete' ? { reason: vars.reason ?? null } : {}),
+      }),
+    onSuccess: (res, vars) => {
+      setConflictMessage(null);
+      // 批量写库后服务端状态整体前移，本地草稿立即作废，否则后续「保存修改」会把旧值写回去
+      draft.reset(selectedFeature);
+      // 后端返回的版本立即成为后续单条/批量写操作的 base_version，不能等 query 刷新
+      setLastBatch({
+        action: vars.action,
+        count: res.processed,
+        versionBefore: baseVersion,
+        versionAfter: res.version,
+      });
+      setVersion(res.version);
+      setSelectedId(null);
+      exitBatchMode();
+      invalidateTaskWorkspace();
+      const desc =
+        vars.action === 'classify' && vars.classId !== undefined
+          ? `已将 ${res.processed} 个图斑改为「${LAND_COVER_MAP[vars.classId].label}」（v${res.version}）`
+          : `已删除 ${res.processed} 个图斑（v${res.version}）`;
+      pushToast('success', vars.action === 'classify' ? '批量赋类完成' : '批量删除完成', desc);
+    },
+    onError: (err) => {
+      if (err instanceof ApiError && err.code === 'VERSION_CONFLICT') {
+        // 版本碰撞时刷新快照，但保留勾选，用户刷新后可直接重试
+        pushToast('warning', '版本已变化，已刷新，请重试', err.message);
+        setConflictMessage(err.message);
+        invalidateTaskWorkspace();
+        return;
+      }
+      if (err instanceof ApiError && err.status === 409) {
+        pushToast('warning', '当前任务状态不允许批量编辑', err.message);
+        return;
+      }
+      if (err instanceof ApiError && err.status === 422) {
+        pushToast('error', '批量操作未通过校验', err.message);
+        return;
+      }
+      handleWriteError(err);
+    },
+  });
+
+  // 撤销上一步批量：用"回退到提交前版本"实现，而不是逆向构造一条批量请求——
+  // 删除掉的图斑用接口重建会换掉 feature_id，历史与审核意见就对不上了。
+  const undoBatchMutation = useMutation({
+    mutationFn: (batch: { action: 'classify' | 'delete'; versionBefore: number; versionAfter: number }) =>
+      versionsApi.restore(
+        taskId,
+        batch.versionBefore,
+        `撤销批量${batch.action === 'classify' ? '赋类' : '删除'}`,
+        batch.versionAfter,
+      ),
+    onSuccess: (res, batch) => {
+      setVersion(res.version);
+      setLastBatch(null);
+      setSelectedId(null);
+      invalidateTaskWorkspace();
+      pushToast('success', '已撤销本次批量', `图斑已回到 v${batch.versionBefore} 的状态（新版本 v${res.version}）`);
+    },
+    onError: (err) => {
+      if (err instanceof ApiError && err.code === 'VERSION_CONFLICT') {
+        pushToast('warning', '版本已变化，撤销未执行', '已有其他改动写入，请从版本记录里选择要回退的版本');
+        invalidateTaskWorkspace();
+        return;
+      }
+      handleWriteError(err);
+    },
+  });
+
+  const submitBatchClassify = () => {
+    if (batchIds.size === 0) {
+      pushToast('info', '请先在地图上点选图斑');
+      return;
+    }
+    if (batchIds.size > BATCH_MAX) {
+      pushToast(
+        'warning',
+        `一次最多处理 ${BATCH_MAX} 个图斑`,
+        `当前已选 ${batchIds.size} 个，请先取消部分选择`,
+      );
+      return;
+    }
+    batchMutation.mutate({ action: 'classify', classId: batchClassId });
+  };
+
+  const submitBatchDelete = () => {
+    if (batchIds.size === 0) {
+      pushToast('info', '请先在地图上点选图斑');
+      return;
+    }
+    if (batchIds.size > BATCH_MAX) {
+      pushToast(
+        'warning',
+        `一次最多处理 ${BATCH_MAX} 个图斑`,
+        `当前已选 ${batchIds.size} 个，请先取消部分选择`,
+      );
+      return;
+    }
+    // 删除原因随版本记录留痕，交由统一弹窗收集；用户取消则什么都不发生。
+    setBatchDeleteOpen(true);
+  };
+
+  const confirmBatchDelete = (reason: string) => {
+    batchMutation.mutate(
+      { action: 'delete', reason: reason || null },
+      { onSettled: () => setBatchDeleteOpen(false) },
+    );
+  };
 
   // Review / Submit mutations
   const reviewWorkflowMutation = useMutation({
@@ -443,7 +789,7 @@ export function MapEditorPage() {
   // Undo & Redo via reverse API requests (produces new version per AGENTS.md §4 #5)
   const executeUndo = useCallback(async () => {
     if (!editAllowed || undoBusy) return;
-    const op = popUndo(taskId);
+    const op = popUndo(undoKey);
     if (!op) return;
     setUndoBusy(true);
     try {
@@ -457,13 +803,14 @@ export function MapEditorPage() {
       } else if (op.type === 'delete') {
         const res = await polygonsApi.create(taskId, {
           base_version: baseVersion,
+          image_id: op.before.image_id,
           class_id: op.before.class_id,
           geometry: op.before.geometry,
           reason: `撤销：${op.label}`,
         });
         nextVersion = res.version;
         // Remap future/past IDs if POST assigned a new UUID
-        remapPolygonId(taskId, op.before.id, res.feature.id);
+        remapPolygonId(undoKey, op.before.id, res.feature.id);
         redoOp = {
           ...op,
           before: { ...op.before, id: res.feature.id },
@@ -473,20 +820,21 @@ export function MapEditorPage() {
         const res = await polygonsApi.update(op.before.id, {
           base_version: baseVersion,
           class_id: op.before.class_id,
-          geometry: op.before.geometry,
+          // 只改类别的那次修改，回滚时只写类别：几何可能来自抽稀视图，绝不能写回。
+          geometry: op.geometryChanged ? op.before.geometry : undefined,
           reason: `撤销：${op.label}`,
         });
         nextVersion = res.version;
         setSelectedId(res.feature.id);
       }
 
-      pushRedo(taskId, redoOp);
+      pushRedo(undoKey, redoOp);
       setConflictMessage(null);
       invalidateTaskWorkspace();
       pushToast('info', `已撤销（生成新版本 v${nextVersion}）`, op.label);
     } catch (err) {
       // Restore op back to undo stack on failure
-      pushUndoAfterRedo(taskId, op);
+      pushUndoAfterRedo(undoKey, op);
       handleWriteError(err);
     } finally {
       setUndoBusy(false);
@@ -496,6 +844,7 @@ export function MapEditorPage() {
     undoBusy,
     popUndo,
     taskId,
+    undoKey,
     baseVersion,
     selectedId,
     remapPolygonId,
@@ -508,7 +857,7 @@ export function MapEditorPage() {
 
   const executeRedo = useCallback(async () => {
     if (!editAllowed || undoBusy) return;
-    const op = popRedo(taskId);
+    const op = popRedo(undoKey);
     if (!op) return;
     setUndoBusy(true);
     try {
@@ -518,12 +867,13 @@ export function MapEditorPage() {
       if (op.type === 'create') {
         const res = await polygonsApi.create(taskId, {
           base_version: baseVersion,
+          image_id: op.after.image_id,
           class_id: op.after.class_id,
           geometry: op.after.geometry,
           reason: `重做：${op.label}`,
         });
         nextVersion = res.version;
-        remapPolygonId(taskId, op.after.id, res.feature.id);
+        remapPolygonId(undoKey, op.after.id, res.feature.id);
         undoOp = {
           ...op,
           after: { ...op.after, id: res.feature.id },
@@ -537,19 +887,19 @@ export function MapEditorPage() {
         const res = await polygonsApi.update(op.after.id, {
           base_version: baseVersion,
           class_id: op.after.class_id,
-          geometry: op.after.geometry,
+          geometry: op.geometryChanged ? op.after.geometry : undefined,
           reason: `重做：${op.label}`,
         });
         nextVersion = res.version;
         setSelectedId(res.feature.id);
       }
 
-      pushUndoAfterRedo(taskId, undoOp);
+      pushUndoAfterRedo(undoKey, undoOp);
       setConflictMessage(null);
       invalidateTaskWorkspace();
       pushToast('info', `已重做（生成新版本 v${nextVersion}）`, op.label);
     } catch (err) {
-      pushRedo(taskId, op);
+      pushRedo(undoKey, op);
       handleWriteError(err);
     } finally {
       setUndoBusy(false);
@@ -559,6 +909,7 @@ export function MapEditorPage() {
     undoBusy,
     popRedo,
     taskId,
+    undoKey,
     baseVersion,
     selectedId,
     remapPolygonId,
@@ -585,6 +936,13 @@ export function MapEditorPage() {
 
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
+        // 草稿优先：Ctrl+Z 先撤掉本地未保存的几何/类别改动，
+        // 而不是把上一条已提交的版本回退掉（那样会额外生成一个版本）。
+        if (draftDirty) {
+          discardDraft();
+          pushToast('info', '已放弃未保存的修改', '画布已恢复到服务端版本，未生成新版本');
+          return;
+        }
         if (e.shiftKey) {
           executeRedo();
         } else {
@@ -602,10 +960,17 @@ export function MapEditorPage() {
         mapCmdRef.current?.cancelActiveDraw();
         setPendingDrawGeom(null);
         setToolMode('select');
+        // 批量模式优先退出，否则 Esc 之后仍然点选不到单选
+        if (batchMode) {
+          setBatchMode(false);
+          setBatchIds(new Set<string>());
+        }
         return;
       }
 
       if (!editAllowed) return;
+      // 批量模式只允许点选，切到绘制/擦除会绕过勾选直接改数据
+      if (batchMode) return;
       const lower = e.key.toLowerCase();
       if (lower === 's') setToolMode('select');
       else if (lower === 'b') setToolMode('draw');
@@ -615,7 +980,7 @@ export function MapEditorPage() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [editAllowed, executeUndo, executeRedo]);
+  }, [editAllowed, executeUndo, executeRedo, batchMode, draftDirty, discardDraft, pushToast]);
 
   const toggleClassVisibility = (cid: ClassId) => {
     setVisibleClasses((prev) => {
@@ -650,7 +1015,7 @@ export function MapEditorPage() {
 
   if (taskQuery.isLoading) {
     return (
-      <div className="h-screen w-screen flex items-center justify-center bg-[#F4F6F8] text-sm text-[#475569]">
+      <div className="h-screen w-screen flex items-center justify-center bg-subtle text-sm text-ink-2">
         正在加载测区影像与矢量工作台...
       </div>
     );
@@ -658,15 +1023,15 @@ export function MapEditorPage() {
 
   if (taskQuery.isError || !task) {
     return (
-      <div className="h-screen w-screen flex items-center justify-center bg-[#F4F6F8] p-6">
-        <div className="bg-white border border-[#DCE2E9] rounded-md p-6 max-w-md w-full">
-          <div className="text-base font-semibold text-[#111827]">无法打开地图编辑工作台</div>
-          <p className="text-xs text-[#64748B] mt-2 leading-relaxed">
+      <div className="h-screen w-screen flex items-center justify-center bg-subtle p-6">
+        <div className="bg-surface border border-line rounded-md p-6 max-w-md w-full">
+          <div className="text-base font-semibold text-ink">无法打开地图编辑工作台</div>
+          <p className="text-xs text-ink-3 mt-2 leading-relaxed">
             {(taskQuery.error as Error)?.message ?? '任务不存在，或当前角色无权查看该任务（404）'}
           </p>
           <Link
             to="/tasks"
-            className="mt-4 inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-[#1B4965] rounded"
+            className="mt-4 inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-on-accent bg-accent rounded"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
             <span>返回调查任务列表</span>
@@ -677,12 +1042,12 @@ export function MapEditorPage() {
   }
 
   const statusMeta = TASK_STATUS_META[task.status];
-  const mapBBox = task.bbox ?? DEFAULT_FALLBACK_BBOX;
+  const mapBBox = activeImage?.bbox ?? task.bbox ?? DEFAULT_FALLBACK_BBOX;
 
   return (
-    <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#F7F8FA]">
+    <div className="h-screen w-screen overflow-hidden flex flex-col bg-subtle">
       {/* Compact Precision Top Command Bar (48px) */}
-      <header className="h-12 bg-white border-b border-[#E4E7EC] px-3 lg:px-4 flex items-center justify-between gap-3 shrink-0 z-30">
+      <header className="h-12 bg-surface border-b border-line px-3 lg:px-4 flex items-center justify-between gap-3 shrink-0 z-30">
         {/* Left: Brand Mark + Back + Task Identity + Status + Version */}
         <div className="flex items-center gap-2.5 min-w-0">
           <Link to="/tasks" className="inline-flex items-center shrink-0" title="LAI-LCS">
@@ -691,32 +1056,32 @@ export function MapEditorPage() {
 
           <Link
             to="/tasks"
-            className="inline-flex items-center gap-1 px-2 h-7 text-xs font-medium text-[#52525B] hover:text-[#18181B] hover:bg-[#F4F5F7] rounded transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1 px-2 h-7 text-xs font-medium text-ink-2 hover:text-ink hover:bg-raised rounded transition-colors whitespace-nowrap shrink-0"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">{t('back_to_tasks')}</span>
           </Link>
 
-          <span className="h-4 w-px bg-[#E4E7EC] shrink-0" aria-hidden="true" />
+          <span className="h-4 w-px bg-line shrink-0" aria-hidden="true" />
 
-          <h1 className="text-[13.5px] font-semibold text-[#18181B] truncate max-w-[200px] md:max-w-[300px] lg:max-w-[440px]">
+          <h1 className="text-[13.5px] font-semibold text-ink truncate max-w-[200px] md:max-w-[300px] lg:max-w-[440px]">
             {task.name}
           </h1>
 
-          <span className="text-xs font-medium text-[#52525B] whitespace-nowrap shrink-0">
+          <span className="text-xs font-medium text-ink-2 whitespace-nowrap shrink-0">
             {statusLabel(task.status)}
           </span>
 
-          <span className="text-[#D4D4D8] shrink-0" aria-hidden="true">
+          <span className="text-ink-3 shrink-0" aria-hidden="true">
             ·
           </span>
 
-          <span className="font-mono-tabular text-xs font-semibold text-[#18181B] whitespace-nowrap shrink-0">
+          <span className="font-mono-tabular text-xs font-semibold text-ink whitespace-nowrap shrink-0">
             v{task.current_version}
           </span>
 
           {!editAllowed && (
-            <span className="hidden xl:inline text-[11px] text-[#71717A] whitespace-nowrap shrink-0">
+            <span className="hidden xl:inline text-[11px] text-ink-3 whitespace-nowrap shrink-0">
               {reviewAllowed ? '审阅只读' : '只读'}
             </span>
           )}
@@ -727,38 +1092,59 @@ export function MapEditorPage() {
           <ThemeLangControls compact />
 
           {editAllowed && (
-            <div className="flex items-center h-7 border border-[#D0D5DD] rounded bg-white overflow-hidden">
+            <div className="flex items-center h-7 border border-line-strong rounded bg-surface overflow-hidden">
               <button
                 type="button"
                 disabled={undoCount === 0 || undoBusy}
                 onClick={executeUndo}
-                title={`${t('undo')} (Ctrl+Z)`}
-                className="h-full inline-flex items-center gap-1 px-2.5 text-xs text-[#3F3F46] hover:bg-[#F7F8FA] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap"
+                title={`${t('undo')}（回退到上一版本，会生成新版本） (Ctrl+Z)`}
+                className="h-full inline-flex items-center gap-1 px-2.5 text-xs text-ink-2 hover:bg-raised disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap"
               >
                 <Undo2Icon />
                 <span className="hidden lg:inline">{t('undo')}</span>
-                <span className="font-mono-tabular text-[11px] text-[#71717A]">{undoCount}</span>
+                <span className="font-mono-tabular text-[11px] text-ink-3">{undoCount}</span>
               </button>
-              <span className="w-px h-3.5 bg-[#E4E7EC]" aria-hidden="true" />
+              <span className="w-px h-3.5 bg-line" aria-hidden="true" />
               <button
                 type="button"
                 disabled={redoCount === 0 || undoBusy}
                 onClick={executeRedo}
                 title={`${t('redo')} (Ctrl+Y)`}
-                className="h-full inline-flex items-center gap-1 px-2.5 text-xs text-[#3F3F46] hover:bg-[#F7F8FA] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap"
+                className="h-full inline-flex items-center gap-1 px-2.5 text-xs text-ink-2 hover:bg-raised disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap"
               >
                 <Redo2 className="w-3.5 h-3.5" />
                 <span className="hidden lg:inline">{t('redo')}</span>
-                <span className="font-mono-tabular text-[11px] text-[#71717A]">{redoCount}</span>
+                <span className="font-mono-tabular text-[11px] text-ink-3">{redoCount}</span>
               </button>
             </div>
+          )}
+
+          {editAllowed && (
+            <button
+              type="button"
+              onClick={() => (batchMode ? exitBatchMode() : enterBatchMode())}
+              aria-pressed={batchMode}
+              title={
+                batchMode
+                  ? '退出批量编辑（Esc）'
+                  : '批量编辑：点选多个图斑后统一赋类或批量删除'
+              }
+              className={`inline-flex items-center gap-1 h-7 px-2.5 text-xs font-medium rounded border transition-colors whitespace-nowrap cursor-pointer ${
+                batchMode
+                  ? 'text-on-accent bg-accent border-accent hover:bg-accent-hover'
+                  : 'text-ink-2 bg-surface border-line-strong hover:bg-raised'
+              }`}
+            >
+              <ListChecks className="w-3.5 h-3.5" />
+              <span>{batchMode ? `批量编辑中 · ${batchIds.size}` : '批量编辑'}</span>
+            </button>
           )}
 
           {submitAllowed && (
             <button
               type="button"
               onClick={() => setReviewDialogMode('submit')}
-              className="inline-flex items-center gap-1 h-7 px-3 text-xs font-medium text-white bg-[#1B4965] hover:bg-[#153A50] rounded transition-colors whitespace-nowrap cursor-pointer"
+              className="inline-flex items-center gap-1 h-7 px-3 text-xs font-medium text-on-accent bg-accent hover:bg-accent-hover rounded transition-colors whitespace-nowrap cursor-pointer"
             >
               <Send className="w-3.5 h-3.5" />
               <span>{t('submit_review')}</span>
@@ -770,7 +1156,7 @@ export function MapEditorPage() {
               <button
                 type="button"
                 onClick={() => setReviewDialogMode('reject')}
-                className="inline-flex items-center gap-1 h-7 px-2.5 text-xs font-medium text-rose-700 bg-white hover:bg-rose-50 border border-rose-300 rounded transition-colors whitespace-nowrap cursor-pointer"
+                className="inline-flex items-center gap-1 h-7 px-2.5 text-xs font-medium text-danger bg-surface hover:bg-danger-soft border border-danger/30 rounded transition-colors whitespace-nowrap cursor-pointer"
               >
                 <XCircle className="w-3.5 h-3.5" />
                 <span>{t('reject')}</span>
@@ -778,7 +1164,7 @@ export function MapEditorPage() {
               <button
                 type="button"
                 onClick={() => setReviewDialogMode('approve')}
-                className="inline-flex items-center gap-1 h-7 px-2.5 text-xs font-medium text-white bg-emerald-700 hover:bg-emerald-800 rounded transition-colors whitespace-nowrap cursor-pointer"
+                className="inline-flex items-center gap-1 h-7 px-2.5 text-xs font-medium text-on-accent bg-success hover:bg-success/90 rounded transition-colors whitespace-nowrap cursor-pointer"
               >
                 <Check className="w-3.5 h-3.5" />
                 <span>{t('approve')}</span>
@@ -791,7 +1177,7 @@ export function MapEditorPage() {
             <button
               type="button"
               onClick={() => setDevMenuOpen((v) => !v)}
-              className="h-7 w-7 inline-flex items-center justify-center text-[#52525B] hover:text-[#18181B] hover:bg-[#F4F5F7] border border-[#E4E7EC] rounded cursor-pointer"
+              className="h-7 w-7 inline-flex items-center justify-center text-ink-2 hover:text-ink hover:bg-raised border border-line rounded cursor-pointer"
               title="更多操作"
               aria-label="更多操作"
             >
@@ -799,17 +1185,17 @@ export function MapEditorPage() {
             </button>
 
             {devMenuOpen && (
-              <div className="absolute right-0 mt-1.5 w-52 bg-white border border-[#E4E7EC] rounded shadow-lg py-1 z-[1100] text-xs">
+              <div className="absolute right-0 mt-1.5 w-52 bg-surface border border-line rounded shadow-lg py-1 z-[1100] text-xs">
                 {user && (
-                  <div className="px-3 py-2 border-b border-[#F1F3F5] text-[#71717A]">
-                    当前用户：<span className="text-[#18181B] font-medium">{user.display_name ?? user.username}</span>
+                  <div className="px-3 py-2 border-b border-line text-ink-3">
+                    当前用户：<span className="text-ink font-medium">{user.display_name ?? user.username}</span>
                   </div>
                 )}
                 {USE_MOCK && editAllowed && (
                   <button
                     type="button"
                     onClick={handleSimulateConflict}
-                    className="w-full text-left px-3 py-2 text-[#3F3F46] hover:bg-[#F7F8FA] cursor-pointer"
+                    className="w-full text-left px-3 py-2 text-ink-2 hover:bg-raised cursor-pointer"
                   >
                     模拟并发版本冲突 (409)
                   </button>
@@ -822,7 +1208,7 @@ export function MapEditorPage() {
                     queryClient.clear();
                     navigate('/login', { replace: true });
                   }}
-                  className="w-full text-left px-3 py-2 text-[#3F3F46] hover:bg-[#F7F8FA] flex items-center gap-2 cursor-pointer"
+                  className="w-full text-left px-3 py-2 text-ink-2 hover:bg-raised flex items-center gap-2 cursor-pointer"
                 >
                   <LogOut className="w-3.5 h-3.5" />
                   <span>退出并返回登录页</span>
@@ -835,9 +1221,9 @@ export function MapEditorPage() {
 
       {/* 409 VERSION_CONFLICT Recovery Banner */}
       {conflictMessage && (
-        <div className="bg-amber-50 border-b border-amber-300 px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-900 shrink-0 z-20">
+        <div className="bg-warning-soft border-b border-warning/40 px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-warning shrink-0 z-20">
           <div className="flex items-center gap-2">
-            <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0" />
+            <AlertTriangle className="w-4 h-4 text-warning shrink-0" />
             <span>
               <strong>409 版本冲突：</strong>
               {conflictMessage}
@@ -850,7 +1236,7 @@ export function MapEditorPage() {
               invalidateTaskWorkspace();
               pushToast('info', '已拉取最新任务版本与多边形快照');
             }}
-            className="inline-flex items-center gap-1 px-3 py-1 text-xs font-medium text-amber-950 bg-white border border-amber-400 hover:bg-amber-100 rounded cursor-pointer"
+            className="inline-flex items-center gap-1 px-3 py-1 text-xs font-medium text-warning bg-surface border border-warning/40 hover:bg-warning-soft rounded cursor-pointer"
           >
             <RefreshCw className="w-3.5 h-3.5" />
             <span>刷新至最新版本</span>
@@ -858,280 +1244,82 @@ export function MapEditorPage() {
         </div>
       )}
 
+      {!USE_MOCK && (Boolean(imagesQuery.data?.items.length) || imageId) && (
+        <div className="flex flex-wrap items-center gap-2 border-b border-line bg-surface px-4 py-1.5 text-xs">
+          <label htmlFor="map-source-image" className="font-semibold">{lang === 'en' ? 'Source image' : '当前影像'}</label>
+          <select id="map-source-image" className="max-w-[58vw] rounded border border-line bg-surface px-2 py-1"
+            value={imageId ?? ''} disabled={undoBusy || createPolygonMutation.isPending || updatePolygonMutation.isPending ||
+              deletePolygonMutation.isPending || batchMutation.isPending || undoBatchMutation.isPending}
+            onChange={(event) => {
+              if (hasPendingWork && !window.confirm(lang === 'en' ? 'Discard unsaved edits and switch image?' : '切换影像会放弃未保存的编辑，继续吗？')) return;
+              const next = new URLSearchParams(search);
+              const chosen = event.target.value;
+              if (chosen) next.set('imageId', chosen); else next.delete('imageId');
+              next.delete('tool');
+              setSearch(next, { replace: true });
+            }}>
+            <option value="">{lang === 'en' ? 'All task images' : '全部影像（任务总览）'}</option>
+            {imageId && !activeImage && <option value={imageId}>{lang === 'en' ? 'Requested image' : '指定影像'}</option>}
+            {imagesQuery.data?.items.map((image) => <option key={image.id} value={image.id}>{image.filename}</option>)}
+          </select>
+          <Link className="text-accent-ink underline" to={'/tasks/' + taskId + '/stats' + (imageId ? '?imageId=' + imageId : '')}>
+            {lang === 'en' ? 'Area statistics' : '查看面积统计'}
+          </Link>
+          {polygonsQuery.isError && <span role="alert" className="text-danger">{polygonsQuery.error.message}</span>}
+          {!imageId && sceneImages.length > 1 && <span className="text-ink-3">{lang === 'en' ? 'Select an image to draw new polygons.' : '新绘图斑前请选择所属影像。'}</span>}
+        </div>
+      )}
       {/* Main 3-Column GIS Workstation */}
       <div className="flex-1 flex min-h-0 relative">
         {/* LEFT PANEL: Basemap, Orthoimage & 7-Class Layer Manager */}
-        <aside
-          className={`${
-            leftOpen ? 'w-[264px]' : 'w-0'
-          } transition-[width] duration-150 bg-white border-r border-[#DCE2E9] flex flex-col overflow-hidden shrink-0 z-20`}
-        >
-          <div className="w-[264px] h-full flex flex-col">
-            <div className="px-3.5 py-2.5 border-b border-[#EDF1F5] flex items-center justify-between shrink-0">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-[#111827]">
-                <Layers className="w-3.5 h-3.5 text-[#1B4965]" />
-                <span>{t('layers_panel')}</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setLeftOpen(false)}
-                className="p-1 text-[#64748B] hover:text-[#111827] cursor-pointer"
-                title="折叠左侧图层栏"
-                aria-label="折叠左侧图层栏"
-              >
-                <ChevronLeft className="w-3.5 h-3.5" />
-              </button>
-            </div>
-
-            <div className="flex-1 overflow-y-auto gis-scroll divide-y divide-[#EDF1F5] text-xs">
-              {/* Section 1: Basemap & Orthoimage */}
-              <section className="p-3.5 space-y-3">
-                <div>
-                  <label
-                    htmlFor="basemap-select"
-                    className="block text-[11px] font-medium text-[#64748B] mb-1"
-                  >
-                    参考底图
-                  </label>
-                  <select
-                    id="basemap-select"
-                    value={basemap}
-                    onChange={(e) => setBasemap(e.target.value as BasemapId)}
-                    className="w-full h-8 px-2.5 text-xs leading-normal bg-[#F8FAFC] border border-[#CBD5E1] rounded focus:outline-none focus:border-[#1B4965] cursor-pointer"
-                  >
-                    {BASEMAP_OPTIONS.map((b) => (
-                      <option key={b.id} value={b.id}>
-                        {b.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                {/* Orthoimage overlay control */}
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <label className="inline-flex items-center gap-1.5 font-medium text-[#111827] cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={showOrtho}
-                        onChange={(e) => setShowOrtho(e.target.checked)}
-                        className="accent-[#1B4965]"
-                      />
-                      <span>航拍正射影像</span>
-                    </label>
-                    <span className="font-mono-tabular text-[11px] text-[#64748B]">
-                      {Math.round(orthoOpacity * 100)}%
-                    </span>
-                  </div>
-                  <PrecisionSlider
-                    min={0}
-                    max={1}
-                    step={0.05}
-                    disabled={!showOrtho}
-                    value={orthoOpacity}
-                    onChange={setOrthoOpacity}
-                    label="航拍正射影像透明度"
-                  />
-                  {imagesQuery.data?.items[0] && (
-                    <div className="text-[10.5px] font-mono-tabular text-[#64748B] leading-relaxed">
-                      {imagesQuery.data.items[0].crs} · {formatImageResolution(imagesQuery.data.items[0].resolution_m)}
-                      · {imagesQuery.data.items[0].width}×{imagesQuery.data.items[0].height}
-                      {USE_MOCK ? ' · 演示正射图' : ''}
-                    </div>
-                  )}
-                </div>
-
-                {/* Vector fill opacity */}
-                <div className="space-y-2">
-                  <div className="flex items-center justify-between">
-                    <span className="text-[#334155]">分类多边形填充透明度</span>
-                    <span className="font-mono-tabular text-[11px] text-[#64748B]">
-                      {Math.round(vectorOpacity * 100)}%
-                    </span>
-                  </div>
-                  <PrecisionSlider
-                    min={0.1}
-                    max={0.85}
-                    step={0.05}
-                    value={vectorOpacity}
-                    onChange={setVectorOpacity}
-                    label="分类多边形填充透明度"
-                  />
-                </div>
-              </section>
-
-              {/* Section 2: 7 Land Cover Layers (strictly class_id 1..7) */}
-              <section className="p-3.5">
-                <div className="flex items-center justify-between mb-2">
-                  <span className="text-[11px] font-medium text-[#64748B]">
-                    7 类地表覆盖图层（1..7）
-                  </span>
-                  <div className="flex items-center gap-2 text-[11px]">
-                    <button
-                      type="button"
-                      onClick={() => setVisibleClasses(new Set(ALL_CLASS_IDS))}
-                      className="text-[#1B4965] hover:underline cursor-pointer"
-                    >
-                      全显
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setVisibleClasses(new Set())}
-                      className="text-[#64748B] hover:text-[#111827] cursor-pointer"
-                    >
-                      全隐
-                    </button>
-                  </div>
-                </div>
-
-                <div className="space-y-1">
-                  {LAND_COVER_CLASSES.map((cls) => {
-                    const visible = visibleClasses.has(cls.class_id);
-                    const count = classCounts.get(cls.class_id) ?? 0;
-                    return (
-                      <div
-                        key={cls.class_id}
-                        className={`flex items-center justify-between px-2 py-1.5 rounded transition-colors ${
-                          visible ? 'hover:bg-[#F8FAFC]' : 'opacity-50 hover:bg-[#F8FAFC]'
-                        }`}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => toggleClassVisibility(cls.class_id)}
-                          className="flex items-center gap-2 flex-1 min-w-0 text-left cursor-pointer"
-                        >
-                          {visible ? (
-                            <Eye className="w-3.5 h-3.5 text-[#475569] shrink-0" />
-                          ) : (
-                            <EyeOff className="w-3.5 h-3.5 text-[#94A3B8] shrink-0" />
-                          )}
-                          <span
-                            className="w-3 h-3 rounded-[2px] shrink-0 border"
-                            style={{ backgroundColor: cls.color, borderColor: cls.borderColor }}
-                          />
-                          <span className="text-[#111827] truncate">{cls.label}</span>
-                          <span className="font-mono-tabular text-[10.5px] text-[#94A3B8]">
-                            {cls.class_id}
-                          </span>
-                        </button>
-
-                        <div className="flex items-center gap-2 shrink-0">
-                          <span className="font-mono-tabular text-[11px] text-[#475569] w-5 text-right">
-                            {count}
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => soloClass(cls.class_id)}
-                            className="text-[10.5px] text-[#64748B] hover:text-[#1B4965] px-1 cursor-pointer"
-                            title={`仅看${cls.label}（再点恢复全部）`}
-                          >
-                            仅看
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </section>
-
-              {/* Section 3: QA & Low-Confidence Review Queue */}
-              <section className="p-3.5 space-y-2.5">
-                <div className="text-[11px] font-medium text-[#64748B]">质检与人工复核筛选</div>
-
-                <label className="flex items-center justify-between cursor-pointer">
-                  <span className="flex items-center gap-1.5 text-[#111827]">
-                    <input
-                      type="checkbox"
-                      checked={highlightLowConfidence}
-                      onChange={(e) => setHighlightLowConfidence(e.target.checked)}
-                      className="accent-rose-600"
-                    />
-                    <span>标红低置信度 (&lt;0.50)</span>
-                  </span>
-                  <span className="font-mono-tabular text-[11px] text-rose-700 font-medium">
-                    {lowConfidenceFeatures.length} 处
-                  </span>
-                </label>
-
-                <label className="flex items-center justify-between cursor-pointer">
-                  <span className="flex items-center gap-1.5 text-[#111827]">
-                    <input
-                      type="checkbox"
-                      checked={onlyManual}
-                      onChange={(e) => setOnlyManual(e.target.checked)}
-                      className="accent-[#1B4965]"
-                    />
-                    <span>仅显示人工修正地块</span>
-                  </span>
-                  <span className="font-mono-tabular text-[11px] text-[#475569]">
-                    {allFeatures.filter((f) => f.properties.source === 'manual').length} 处
-                  </span>
-                </label>
-
-                {lowConfidenceFeatures.length > 0 && (
-                  <div className="pt-1.5 space-y-1">
-                    <div className="text-[11px] text-rose-700 font-medium">
-                      待复核低置信度地块（点击定位）
-                    </div>
-                    {lowConfidenceFeatures.map((lf) => {
-                      const cls = LAND_COVER_MAP[lf.properties.class_id];
-                      return (
-                        <button
-                          key={lf.id}
-                          type="button"
-                          onClick={() => {
-                            setSelectedId(lf.id);
-                            setRightOpen(true);
-                            setRightTab('attributes');
-                            mapCmdRef.current?.focusPolygon(lf);
-                          }}
-                          className={`w-full text-left px-2.5 py-1.5 rounded border text-[11.5px] flex items-center justify-between transition-colors cursor-pointer ${
-                            selectedId === lf.id
-                              ? 'border-rose-400 bg-rose-50 text-rose-900'
-                              : 'border-[#EDF1F5] bg-[#F8FAFC] hover:border-rose-300 text-[#334155]'
-                          }`}
-                        >
-                          <span className="flex items-center gap-1.5 truncate">
-                            <Crosshair className="w-3 h-3 text-rose-600 shrink-0" />
-                            <span>{cls.label}</span>
-                            <span className="font-mono-tabular text-[10.5px] text-[#64748B] truncate">
-                              {lf.id}
-                            </span>
-                          </span>
-                          <span className="font-mono-tabular text-rose-700 font-medium shrink-0">
-                            {((lf.properties.confidence ?? 0) * 100).toFixed(0)}%
-                          </span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </section>
-
-              {/* Section 4: 图斑级审核问题（[扩展] 契约 §4.10） */}
-              <section className="p-3.5 space-y-2.5 border-t border-[#EDF1F5]">
-                <div className="text-[11px] font-medium text-[#64748B]">审核问题整改</div>
-                <ReviewIssuesPanel
-                  taskId={taskId}
-                  mode="edit"
-                  selectedFeature={selectedFeature}
-                  cursorLngLat={cursorLngLat}
-                  onLocate={(issue) => {
-                    const target = issue.feature_id
-                      ? allFeatures.find((f) => f.id === issue.feature_id)
-                      : null;
-                    if (target) {
-                      setSelectedId(target.id);
-                      mapCmdRef.current?.focusPolygon(target);
-                    } else {
-                      mapCmdRef.current?.focusPoint(issue.point[0], issue.point[1]);
-                    }
-                  }}
-                />
-              </section>
-            </div>
-          </div>
-        </aside>
+        <EditorLayersPanel
+          open={leftOpen}
+          onCollapse={() => setLeftOpen(false)}
+          panelTitle={t('layers_panel')}
+          basemap={basemap}
+          onBasemapChange={setBasemap}
+          showOrtho={showOrtho}
+          onShowOrthoChange={setShowOrtho}
+          orthoOpacity={orthoOpacity}
+          onOrthoOpacityChange={setOrthoOpacity}
+          vectorOpacity={vectorOpacity}
+          onVectorOpacityChange={setVectorOpacity}
+          image={activeImage ?? (sceneImages.length === 1 ? sceneImages[0] : undefined)}
+          showMockNote={USE_MOCK}
+          visibleClasses={visibleClasses}
+          classCounts={classCounts}
+          onToggleClass={toggleClassVisibility}
+          onShowAllClasses={() => setVisibleClasses(new Set(ALL_CLASS_IDS))}
+          onHideAllClasses={() => setVisibleClasses(new Set())}
+          onSoloClass={soloClass}
+          highlightLowConfidence={highlightLowConfidence}
+          onHighlightLowConfidenceChange={setHighlightLowConfidence}
+          lowConfidenceFeatures={lowConfidenceFeatures}
+          selectedId={selectedId}
+          onFocusFeature={(feature) => {
+            setSelectedId(feature.id);
+            setRightOpen(true);
+            setRightTab('attributes');
+            mapCmdRef.current?.focusPolygon(feature);
+          }}
+          manualCount={allFeatures.filter((f) => f.properties.source === 'manual').length}
+          onlyManual={onlyManual}
+          onOnlyManualChange={setOnlyManual}
+          taskId={taskId}
+          selectedFeature={selectedFeature}
+          cursorLngLat={cursorLngLat}
+          onLocateIssue={(issue) => {
+            const target = issue.feature_id
+              ? allFeatures.find((f) => f.id === issue.feature_id)
+              : null;
+            if (target) {
+              setSelectedId(target.id);
+              mapCmdRef.current?.focusPolygon(target);
+            } else {
+              mapCmdRef.current?.focusPoint(issue.point[0], issue.point[1]);
+            }
+          }}
+        />
 
         {/* CENTER MAP VIEWPORT */}
         <div className="flex-1 relative min-w-0 h-full">
@@ -1140,7 +1328,7 @@ export function MapEditorPage() {
             <button
               type="button"
               onClick={() => setLeftOpen(true)}
-              className="absolute top-3 left-3 z-[600] bg-white border border-[#DCE2E9] shadow-sm rounded p-2 text-[#334155] hover:text-[#111827] cursor-pointer"
+              className="absolute top-3 left-3 z-[600] bg-surface border border-line shadow-sm rounded p-2 text-ink-2 hover:text-ink cursor-pointer"
               title="展开图层栏"
               aria-label="展开图层栏"
             >
@@ -1152,7 +1340,7 @@ export function MapEditorPage() {
             <button
               type="button"
               onClick={() => setRightOpen(true)}
-              className="absolute top-3 right-3 z-[600] bg-white border border-[#DCE2E9] shadow-sm rounded p-2 text-[#334155] hover:text-[#111827] cursor-pointer"
+              className="absolute top-3 right-3 z-[600] bg-surface border border-line shadow-sm rounded p-2 text-ink-2 hover:text-ink cursor-pointer"
               title="展开属性与统计栏"
               aria-label="展开属性与统计栏"
             >
@@ -1168,7 +1356,7 @@ export function MapEditorPage() {
           >
             {/* Primary Edit Tools (F6: S/B/M/E — shown only when editing is permitted) */}
             {editAllowed && (
-              <div className="bg-white border border-[#DCE2E9] rounded-md shadow-sm p-1 flex flex-col gap-1">
+              <div className="bg-surface border border-line rounded-md shadow-sm p-1 flex flex-col gap-1">
                 {(
                   [
                     {
@@ -1202,18 +1390,22 @@ export function MapEditorPage() {
                     <button
                       key={id}
                       type="button"
-                      onClick={() => setToolMode(id)}
+                      onClick={() => {
+                        // 切到绘制/擦除后地图点击不再触发勾选，先退出批量模式避免误改数据
+                        if (batchMode) exitBatchMode();
+                        setToolMode(id);
+                      }}
                       title={`${label}（快捷键 ${shortcut}）`}
                       className={`w-9 h-9 rounded flex flex-col items-center justify-center transition-colors relative cursor-pointer ${
                         active
-                          ? 'bg-[#1B4965] text-white'
-                          : 'text-[#334155] hover:bg-[#F1F5F9] hover:text-[#111827]'
+                          ? 'bg-accent text-on-accent'
+                          : 'text-ink-2 hover:bg-raised hover:text-ink'
                       }`}
                     >
                       <Icon className="w-4 h-4" />
                       <span
                         className={`text-[9px] font-mono-tabular leading-none mt-0.5 ${
-                          active ? 'text-white/85' : 'text-[#94A3B8]'
+                          active ? 'text-on-accent/85' : 'text-ink-3'
                         }`}
                       >
                         {shortcut}
@@ -1224,12 +1416,42 @@ export function MapEditorPage() {
               </div>
             )}
 
+            {/* 批量编辑开关：点选多个图斑后一次性提交 */}
+            {editAllowed && (
+              <div className="bg-surface border border-line rounded-md shadow-sm p-1">
+                <button
+                  type="button"
+                  onClick={() => (batchMode ? exitBatchMode() : enterBatchMode())}
+                  title={
+                    batchMode
+                      ? '退出批量编辑（Esc）'
+                      : '批量编辑：点选多个图斑后统一赋类或删除'
+                  }
+                  aria-pressed={batchMode}
+                  className={`w-9 h-9 rounded flex flex-col items-center justify-center transition-colors cursor-pointer ${
+                    batchMode
+                      ? 'bg-accent text-on-accent'
+                      : 'text-ink-2 hover:bg-raised hover:text-ink'
+                  }`}
+                >
+                  <ListChecks className="w-4 h-4" />
+                  <span
+                    className={`text-[9px] leading-none mt-0.5 ${
+                      batchMode ? 'text-on-accent/85' : 'text-ink-3'
+                    }`}
+                  >
+                    批量
+                  </span>
+                </button>
+              </div>
+            )}
+
             {/* Viewport Zoom & Extent Controls */}
-            <div className="bg-white border border-[#DCE2E9] rounded-md shadow-sm p-1 flex flex-col gap-0.5">
+            <div className="bg-surface border border-line rounded-md shadow-sm p-1 flex flex-col gap-0.5">
               <button
                 type="button"
                 onClick={() => mapCmdRef.current?.zoomIn()}
-                className="w-9 h-8 rounded flex items-center justify-center text-[#334155] hover:bg-[#F1F5F9] cursor-pointer"
+                className="w-9 h-8 rounded flex items-center justify-center text-ink-2 hover:bg-raised cursor-pointer"
                 title="放大"
                 aria-label="放大地图"
               >
@@ -1238,17 +1460,17 @@ export function MapEditorPage() {
               <button
                 type="button"
                 onClick={() => mapCmdRef.current?.zoomOut()}
-                className="w-9 h-8 rounded flex items-center justify-center text-[#334155] hover:bg-[#F1F5F9] cursor-pointer"
+                className="w-9 h-8 rounded flex items-center justify-center text-ink-2 hover:bg-raised cursor-pointer"
                 title="缩小"
                 aria-label="缩小地图"
               >
                 <Minus className="w-4 h-4" />
               </button>
-              <div className="h-px bg-[#EDF1F5] my-0.5" />
+              <div className="h-px bg-subtle my-0.5" />
               <button
                 type="button"
                 onClick={() => mapCmdRef.current?.fitTaskBounds()}
-                className="w-9 h-8 rounded flex items-center justify-center text-[#334155] hover:bg-[#F1F5F9] cursor-pointer"
+                className="w-9 h-8 rounded flex items-center justify-center text-ink-2 hover:bg-raised cursor-pointer"
                 title="缩放至测区全幅范围"
                 aria-label="缩放至测区全幅范围"
               >
@@ -1258,9 +1480,9 @@ export function MapEditorPage() {
           </div>
 
           {/* Top-Center Contextual Tool Instruction Bar */}
-          {editAllowed && (
+          {editAllowed && !batchMode && (
             <div className="absolute top-3 left-1/2 -translate-x-1/2 z-[600] pointer-events-none max-w-[calc(100%-116px)]">
-              <div className="bg-white/95 border border-[#DCE2E9] shadow-sm rounded px-3 py-1.5 text-[11.5px] text-[#334155] whitespace-nowrap">
+              <div className="bg-surface/95 border border-line shadow-sm rounded px-3 py-1.5 text-[11.5px] text-ink-2 whitespace-nowrap">
                 {toolMode === 'select' &&
                   (selectedFeature
                     ? '顶点编辑：拖拽白色节点调整轮廓，点击边中点新增节点'
@@ -1275,17 +1497,115 @@ export function MapEditorPage() {
             </div>
           )}
 
+          {/* 批量操作条：勾选与提交集中在这里，不与单选属性面板抢焦点 */}
+          {editAllowed && batchMode && (
+            <div className="absolute top-3 left-1/2 -translate-x-1/2 z-[600] max-w-[calc(100%-116px)]">
+              <div className="bg-surface/95 border border-accent/40 shadow-sm rounded px-3 py-2 flex flex-wrap items-center gap-2 text-[11.5px] text-ink-2">
+                <span className="font-medium">
+                  已选{' '}
+                  <span className="font-mono-tabular text-accent-ink">{batchIds.size}</span> 个图斑
+                </span>
+                {batchIds.size > BATCH_MAX && (
+                  <span className="text-danger">
+                    超出单次上限 {BATCH_MAX} 个，请取消部分选择
+                  </span>
+                )}
+                <span className="w-px h-4 bg-line" />
+                <label className="flex items-center gap-1">
+                  改为
+                  <select
+                    value={batchClassId}
+                    onChange={(e) => {
+                      // 下拉值来自 LAND_COVER_CLASSES 本身，回查拿到带类型的 ClassId，避免裸断言
+                      const next = LAND_COVER_CLASSES.find(
+                        (c) => String(c.class_id) === e.target.value,
+                      );
+                      if (next) setBatchClassId(next.class_id);
+                    }}
+                    disabled={batchMutation.isPending}
+                    className="h-6 rounded border border-line-strong bg-surface px-1 text-[11.5px]"
+                    aria-label="批量目标类目"
+                  >
+                    {LAND_COVER_CLASSES.filter((c) => c.class_id !== 1).map((c) => (
+                      <option key={c.class_id} value={c.class_id}>
+                        {c.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <button
+                  type="button"
+                  onClick={submitBatchClassify}
+                  disabled={
+                    batchMutation.isPending || batchIds.size === 0 || batchIds.size > BATCH_MAX
+                  }
+                  className="h-6 px-2 rounded bg-accent text-on-accent disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  {batchMutation.isPending ? '提交中…' : '批量赋类'}
+                </button>
+                <button
+                  type="button"
+                  onClick={submitBatchDelete}
+                  disabled={
+                    batchMutation.isPending || batchIds.size === 0 || batchIds.size > BATCH_MAX
+                  }
+                  className="h-6 px-2 rounded border border-danger/40 text-danger hover:bg-danger-soft disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  批量删除
+                </button>
+                <button
+                  type="button"
+                  onClick={exitBatchMode}
+                  className="h-6 px-2 rounded border border-line-strong hover:bg-raised cursor-pointer"
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* 批量提交后的撤销条：只显示最近一次，且提示"回退会生成新版本" */}
+          {editAllowed && !batchMode && lastBatch && (
+            <div className="absolute top-3 left-1/2 -translate-x-1/2 z-[600] max-w-[calc(100%-116px)]">
+              <div className="bg-surface/95 border border-accent/40 shadow-sm rounded px-3 py-1.5 flex items-center gap-2 text-[11.5px] text-ink-2">
+                <span>
+                  刚{lastBatch.action === 'classify' ? '批量赋类' : '批量删除'}{' '}
+                  <span className="font-mono-tabular">{lastBatch.count}</span> 个图斑（v
+                  {lastBatch.versionAfter}）
+                </span>
+                <button
+                  type="button"
+                  onClick={() => undoBatchMutation.mutate(lastBatch)}
+                  disabled={undoBatchMutation.isPending}
+                  className="h-6 px-2 rounded border border-accent/40 text-accent-ink hover:bg-raised disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer inline-flex items-center gap-1"
+                >
+                  <Undo2 className="w-3 h-3" />
+                  {undoBatchMutation.isPending ? '撤销中…' : '撤销'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setLastBatch(null)}
+                  className="h-6 px-2 rounded border border-line-strong hover:bg-raised cursor-pointer"
+                >
+                  忽略
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* Actual Leaflet + Geoman Map Canvas */}
           {viewAllowed ? (
             <GisMapCanvas
               bbox={mapBBox}
-              images={imagesQuery.data?.items ?? []}
+              images={sceneImages}
               imagePreviews={imagePreviews}
               features={filteredFeatures}
               selectedId={selectedId}
+              selectedIds={batchMode ? batchIds : undefined}
               hoveredId={hoveredFeature?.id ?? null}
               toolMode={toolMode}
               canEdit={editAllowed}
+              vertexEditEnabled={vertexEditEnabled}
               basemap={basemap}
               showOrtho={showOrtho}
               orthoOpacity={orthoOpacity}
@@ -1300,6 +1620,20 @@ export function MapEditorPage() {
                 );
               }}
               onSelectFeature={(id) => {
+                if (batchMode) {
+                  // 批量模式下点图斑是勾选/取消勾选，点空白不改变已有选择
+                  if (id) toggleBatchId(id);
+                  return;
+                }
+                // 有未保存的草稿时不许直接换图斑：草稿会丢，而且用户往往没意识到
+                if (draftDirty && id !== selectedId) {
+                  pushToast(
+                    'warning',
+                    '当前图斑有未保存的修改',
+                    '请先点「保存修改」，或点「放弃」后再切换图斑',
+                  );
+                  return;
+                }
                 setSelectedId(id);
                 if (id) setRightTab('attributes');
               }}
@@ -1313,15 +1647,39 @@ export function MapEditorPage() {
                 setMapZoom(z);
               }}
               onDrawComplete={(geom) => setPendingDrawGeom(geom)}
-              onGeometryCommit={(feature, geometry, defaultReason) => {
-                updatePolygonMutation.mutate({
-                  before: feature,
-                  geometry,
-                  reason: defaultReason,
-                  label: `${defaultReason}（${LAND_COVER_MAP[feature.properties.class_id].label}）`,
-                });
+              onGeometryDraft={(feature, geometry, cause) => {
+                // 只记草稿：不请求、不升版本。真正写库在右侧「保存修改」。
+                // 缩远时列表拉的是 2 m 抽稀几何（polygonSimplify>0），此时改顶点、
+                // 或把这份几何写回服务端，都会把抽稀后的轮廓当成成果——直接拦住。
+                if (polygonSimplify > 0) {
+                  pushToast(
+                    'warning',
+                    '当前为抽稀视图，不能编辑顶点',
+                    '请放大到 15 级以上再改边界：缩远时加载的是简化轮廓，写回会丢精度',
+                  );
+                  invalidateTaskWorkspace();
+                  return;
+                }
+                if (draftDirty && feature.id !== selectedId) {
+                  pushToast('warning', '另一个图斑有未保存的修改', '请先保存或放弃，再编辑这个图斑');
+                  return;
+                }
+                applyDraftGeometry(geometry, cause);
+                if (feature.id !== selectedId) {
+                  setSelectedId(feature.id);
+                  setRightTab('attributes');
+                  setVertexEditOverride('auto');
+                }
               }}
               onEraseFeature={(feature) => {
+                if (polygonSimplify > 0) {
+                  pushToast(
+                    'warning',
+                    '当前为抽稀视图，暂不能删除',
+                    '删除后撤销需要完整轮廓，请放大到 15 级以上再删',
+                  );
+                  return;
+                }
                 deletePolygonMutation.mutate({
                   feature,
                   reason: '橡皮工具删除误判多边形',
@@ -1329,17 +1687,17 @@ export function MapEditorPage() {
               }}
               onInvalidGeometry={(msg) => {
                 pushToast('error', '几何校验未通过（GEOMETRY_INVALID）', msg);
-                queryClient.invalidateQueries({ queryKey: ['task-polygons', taskId] });
+                invalidateTaskWorkspace();
               }}
               commandRef={mapCmdRef}
             />
           ) : (
-            <div className="w-full h-full flex items-center justify-center bg-[#E9EEF3] p-6">
-              <div className="bg-white border border-[#DCE2E9] rounded-md p-6 max-w-md text-center">
-                <div className="text-sm font-semibold text-[#111827]">
+            <div className="w-full h-full flex items-center justify-center bg-subtle p-6">
+              <div className="bg-surface border border-line rounded-md p-6 max-w-md text-center">
+                <div className="text-sm font-semibold text-ink">
                   当前任务状态为“{statusMeta.label}”，暂无可展示的矢量多边形
                 </div>
-                <p className="text-xs text-[#64748B] mt-1.5 leading-relaxed">
+                <p className="text-xs text-ink-3 mt-1.5 leading-relaxed">
                   按接口契约 §2.2，仅在 AI 推理完成进入“待审核”或“已完成”状态后开放地图矢量查看与编辑。
                 </p>
               </div>
@@ -1348,8 +1706,8 @@ export function MapEditorPage() {
 
           {/* F5 Floating Hover Attribute Card (appears <100ms, non-blocking) */}
           {hoveredFeature && (
-            <div className="absolute bottom-11 right-3 z-[650] pointer-events-none w-[284px] bg-white/96 border border-[#CBD5E1] shadow-md rounded-md p-3 text-xs">
-              <div className="flex items-center justify-between gap-2 pb-2 border-b border-[#EDF1F5]">
+            <div className="absolute bottom-11 right-3 z-[650] pointer-events-none w-[284px] bg-surface/96 border border-line-strong shadow-md rounded-md p-3 text-xs">
+              <div className="flex items-center justify-between gap-2 pb-2 border-b border-line">
                 <div className="flex items-center gap-2 min-w-0">
                   <span
                     className="w-3 h-3 rounded-[2px] shrink-0 border"
@@ -1358,36 +1716,36 @@ export function MapEditorPage() {
                       borderColor: LAND_COVER_MAP[hoveredFeature.properties.class_id].borderColor,
                     }}
                   />
-                  <span className="font-semibold text-[#111827] truncate">
+                  <span className="font-semibold text-ink truncate">
                     {LAND_COVER_MAP[hoveredFeature.properties.class_id].label}
                   </span>
-                  <span className="font-mono-tabular text-[10.5px] text-[#64748B]">
+                  <span className="font-mono-tabular text-[10.5px] text-ink-3">
                     #{hoveredFeature.properties.class_id}
                   </span>
                 </div>
-                <span className="text-[11px] text-[#475569] shrink-0">
+                <span className="text-[11px] text-ink-2 shrink-0">
                   {hoveredFeature.properties.source === 'ai' ? 'AI 推理' : '人工修正'}
                 </span>
               </div>
 
               <dl className="mt-2 space-y-1.5 text-[11.5px]">
                 <div className="flex justify-between gap-2">
-                  <dt className="text-[#64748B] shrink-0">
+                  <dt className="text-ink-3 shrink-0">
                     面积{USE_MOCK ? '（演示）' : ''}
                   </dt>
-                  <dd className="font-mono-tabular text-[#111827] text-right whitespace-nowrap">
+                  <dd className="font-mono-tabular text-ink text-right whitespace-nowrap">
                     {hoveredFeature.properties.area_mu.toFixed(2)} 亩 ·{' '}
                     {hoveredFeature.properties.area_m2.toLocaleString('zh-CN')} m²
                   </dd>
                 </div>
                 <div className="flex justify-between gap-2">
-                  <dt className="text-[#64748B]">AI 置信度</dt>
+                  <dt className="text-ink-3">AI 置信度</dt>
                   <dd
                     className={`font-mono-tabular ${
                       hoveredFeature.properties.confidence !== null &&
                       hoveredFeature.properties.confidence < 0.5
-                        ? 'text-rose-700 font-semibold'
-                        : 'text-[#111827]'
+                        ? 'text-danger font-semibold'
+                        : 'text-ink'
                     }`}
                   >
                     {hoveredFeature.properties.confidence !== null
@@ -1396,17 +1754,17 @@ export function MapEditorPage() {
                   </dd>
                 </div>
                 <div className="flex justify-between gap-2">
-                  <dt className="text-[#64748B]">最近修改</dt>
-                  <dd className="font-mono-tabular text-[#475569]">
+                  <dt className="text-ink-3">最近修改</dt>
+                  <dd className="font-mono-tabular text-ink-2">
                     {hoveredFeature.properties.modified_by?.username ?? 'AI 模型'} ·{' '}
-                    {formatTimeShort(hoveredFeature.properties.modified_at)}
+                    {formatMonthDayTime(hoveredFeature.properties.modified_at)}
                   </dd>
                 </div>
               </dl>
 
               {hoveredFeature.properties.confidence !== null &&
                 hoveredFeature.properties.confidence < 0.5 && (
-                  <div className="mt-2 pt-1.5 border-t border-rose-200 text-[11px] font-medium text-rose-700">
+                  <div className="mt-2 pt-1.5 border-t border-danger/30 text-[11px] font-medium text-danger">
                     低置信度，请人工复核
                   </div>
                 )}
@@ -1414,26 +1772,31 @@ export function MapEditorPage() {
           )}
 
           {/* Bottom-Left Scientific Coordinate & Viewport Telemetry HUD */}
-          <div className="absolute bottom-3 left-3 z-[600] bg-white/92 border border-[#DCE2E9] rounded px-2.5 py-1 text-[11px] font-mono-tabular text-[#334155] flex items-center gap-2.5 pointer-events-none shadow-xs max-w-[calc(100%-24px)]">
+          <div className="absolute bottom-3 left-3 z-[600] bg-surface/92 border border-line rounded px-2.5 py-1 text-[11px] font-mono-tabular text-ink-2 flex items-center gap-2.5 pointer-events-none shadow-xs max-w-[calc(100%-24px)]">
             <span>
               {cursorLngLat
                 ? `LNG ${cursorLngLat[0].toFixed(5)}°  LAT ${cursorLngLat[1].toFixed(5)}°`
                 : `CENTER ${((mapBBox[0] + mapBBox[2]) / 2).toFixed(5)}°E, ${((mapBBox[1] + mapBBox[3]) / 2).toFixed(5)}°N`}
             </span>
-            <span className="text-[#CBD5E1]" aria-hidden="true">
+            <span className="text-ink-3" aria-hidden="true">
               |
             </span>
             <span>EPSG:4326</span>
-            <span className="text-[#CBD5E1]" aria-hidden="true">
+            <span className="text-ink-3" aria-hidden="true">
               |
             </span>
             <span>Z{mapZoom}</span>
-            <span className="text-[#CBD5E1] hidden sm:inline" aria-hidden="true">
+            <span className="text-ink-3 hidden sm:inline" aria-hidden="true">
               |
             </span>
-            <span className="hidden sm:inline">
-              显示 {filteredFeatures.length}/{allFeatures.length} 块
+            <span className="hidden sm:inline" title="已按当前视口裁剪，缩放或平移后自动更新">
+              显示 {filteredFeatures.length}/{classFilteredCount} 块
             </span>
+            {perfEnabled && (
+              <span className="hidden sm:inline font-mono-tabular text-warning">
+                FPS {fps} · 选中顶点 {selectedVertexCount}
+              </span>
+            )}
           </div>
         </div>
 
@@ -1441,11 +1804,11 @@ export function MapEditorPage() {
         <aside
           className={`${
             rightOpen ? 'w-[316px]' : 'w-0'
-          } transition-[width] duration-150 bg-white border-l border-[#DCE2E9] flex flex-col overflow-hidden shrink-0 z-20`}
+          } transition-[width] duration-150 bg-surface border-l border-line flex flex-col overflow-hidden shrink-0 z-20`}
         >
           <div className="w-[316px] h-full flex flex-col">
             {/* Right Panel Tab Strip */}
-            <div className="px-2 pt-2 border-b border-[#DCE2E9] flex items-center justify-between shrink-0 bg-[#F8FAFC]">
+            <div className="px-2 pt-2 border-b border-line flex items-center justify-between shrink-0 bg-subtle">
               <div className="flex items-center gap-0.5">
                 {(
                   [
@@ -1462,8 +1825,8 @@ export function MapEditorPage() {
                       onClick={() => setRightTab(id)}
                       className={`inline-flex items-center gap-1 px-2.5 py-2 text-xs font-medium border-b-2 -mb-px transition-colors whitespace-nowrap cursor-pointer ${
                         active
-                          ? 'border-[#1B4965] text-[#1B4965] bg-white rounded-t'
-                          : 'border-transparent text-[#475569] hover:text-[#111827]'
+                          ? 'border-accent text-accent-ink bg-surface rounded-t'
+                          : 'border-transparent text-ink-2 hover:text-ink'
                       }`}
                     >
                       <Icon className="w-3.5 h-3.5" />
@@ -1476,7 +1839,7 @@ export function MapEditorPage() {
               <button
                 type="button"
                 onClick={() => setRightOpen(false)}
-                className="p-1.5 mb-1 text-[#64748B] hover:text-[#111827] cursor-pointer"
+                className="p-1.5 mb-1 text-ink-3 hover:text-ink cursor-pointer"
                 title="折叠右侧属性栏"
                 aria-label="折叠右侧属性栏"
               >
@@ -1488,19 +1851,23 @@ export function MapEditorPage() {
             {rightTab === 'attributes' && (
               <div className="flex-1 overflow-y-auto gis-scroll p-4 text-xs">
                 {!selectedFeature ? (
-                  <div className="py-10 text-center space-y-2">
-                    <div className="text-[#111827] font-medium">尚未选中地块多边形</div>
-                    <p className="text-[11.5px] text-[#64748B] leading-relaxed">
-                      {editAllowed
-                        ? '在地图上单击任意多边形可查看其完整属性、置信度与历史归属，并直接修改地表类别或拖拽顶点调整边界。'
-                        : '在地图上单击任意多边形可查看其完整属性、置信度、面积与历史修改记录。'}
-                    </p>
+                  <div className="space-y-3">
+                    <EmptyState
+                      compact
+                      icon={<MousePointerSquareDashed className="h-5 w-5" />}
+                      title="尚未选中地块多边形"
+                      description={
+                        editAllowed
+                          ? '在地图上单击任意多边形可查看其完整属性、置信度与历史归属，并直接修改地表类别或拖拽顶点调整边界。'
+                          : '在地图上单击任意多边形可查看其完整属性、置信度、面积与历史修改记录。'
+                      }
+                    />
                     {task.last_review && (
-                      <div className="mt-5 text-left p-3 bg-[#F8FAFC] border border-[#DCE2E9] rounded">
-                        <div className="font-medium text-[#111827]">
+                      <div className="p-3 bg-subtle border border-line rounded-lg">
+                        <div className="font-medium text-ink">
                           最近审核记录（{task.last_review.by.username}）
                         </div>
-                        <p className="text-[11.5px] text-[#475569] mt-1 leading-relaxed">
+                        <p className="text-[11.5px] text-ink-2 mt-1 leading-relaxed">
                           {task.last_review.comment ?? '无附加意见'}
                         </p>
                       </div>
@@ -1509,7 +1876,7 @@ export function MapEditorPage() {
                 ) : (
                   <div className="space-y-4">
                     {/* Header summary */}
-                    <div className="pb-3 border-b border-[#EDF1F5]">
+                    <div className="pb-3 border-b border-line">
                       <div className="flex items-center justify-between gap-2">
                         <div className="flex items-center gap-2">
                           <span
@@ -1521,18 +1888,18 @@ export function MapEditorPage() {
                                 LAND_COVER_MAP[selectedFeature.properties.class_id].borderColor,
                             }}
                           />
-                          <span className="text-sm font-semibold text-[#111827]">
+                          <span className="text-sm font-semibold text-ink">
                             {LAND_COVER_MAP[selectedFeature.properties.class_id].label}
                           </span>
-                          <span className="font-mono-tabular text-[11px] text-[#64748B]">
+                          <span className="font-mono-tabular text-[11px] text-ink-3">
                             class_id={selectedFeature.properties.class_id}
                           </span>
                         </div>
-                        <span className="font-mono-tabular text-[11px] text-[#475569]">
+                        <span className="font-mono-tabular text-[11px] text-ink-2">
                           更新于 v{selectedFeature.properties.updated_in_version}
                         </span>
                       </div>
-                      <div className="mt-1 font-mono-tabular text-[11px] text-[#64748B]">
+                      <div className="mt-1 font-mono-tabular text-[11px] text-ink-3">
                         ID：{selectedFeature.id}
                       </div>
                     </div>
@@ -1540,7 +1907,7 @@ export function MapEditorPage() {
                     {/* Low confidence alert */}
                     {selectedFeature.properties.confidence !== null &&
                       selectedFeature.properties.confidence < 0.5 && (
-                        <div className="p-2.5 bg-rose-50 border border-rose-200 rounded text-rose-800 text-[11.5px] leading-relaxed">
+                        <div className="p-2.5 bg-danger-soft border border-danger/30 rounded text-danger text-[11.5px] leading-relaxed">
                           <strong>低置信度，请人工复核：</strong>AI 识别置信度仅{' '}
                           <span className="font-mono-tabular font-semibold">
                             {(selectedFeature.properties.confidence * 100).toFixed(1)}%
@@ -1550,52 +1917,52 @@ export function MapEditorPage() {
                       )}
 
                     {/* Structured Attributes Table */}
-                    <dl className="grid grid-cols-2 gap-y-2.5 gap-x-3 pb-3.5 border-b border-[#EDF1F5]">
+                    <dl className="grid grid-cols-2 gap-y-2.5 gap-x-3 pb-3.5 border-b border-line">
                       <div>
-                        <dt className="text-[#64748B]">
+                        <dt className="text-ink-3">
                           面积（亩）{USE_MOCK ? '·演示' : ''}
                         </dt>
-                        <dd className="mt-0.5 font-mono-tabular text-sm font-semibold text-[#111827]">
+                        <dd className="mt-0.5 font-mono-tabular text-sm font-semibold text-ink">
                           {selectedFeature.properties.area_mu.toFixed(4)}
                         </dd>
                       </div>
                       <div>
-                        <dt className="text-[#64748B]">
+                        <dt className="text-ink-3">
                           面积（m²）{USE_MOCK ? '·演示' : ''}
                         </dt>
-                        <dd className="mt-0.5 font-mono-tabular text-sm font-semibold text-[#111827]">
+                        <dd className="mt-0.5 font-mono-tabular text-sm font-semibold text-ink">
                           {selectedFeature.properties.area_m2.toLocaleString('zh-CN', {
                             minimumFractionDigits: 2,
                           })}
                         </dd>
                       </div>
                       <div>
-                        <dt className="text-[#64748B]">AI 置信度</dt>
-                        <dd className="mt-0.5 font-mono-tabular text-[#111827]">
+                        <dt className="text-ink-3">AI 置信度</dt>
+                        <dd className="mt-0.5 font-mono-tabular text-ink">
                           {selectedFeature.properties.confidence !== null
                             ? `${(selectedFeature.properties.confidence * 100).toFixed(1)}%`
                             : 'null（人工新增）'}
                         </dd>
                       </div>
                       <div>
-                        <dt className="text-[#64748B]">数据来源</dt>
-                        <dd className="mt-0.5 text-[#111827]">
+                        <dt className="text-ink-3">数据来源</dt>
+                        <dd className="mt-0.5 text-ink">
                           {selectedFeature.properties.source === 'ai'
                             ? 'AI 自动分割 (ai)'
                             : '人工修正 (manual)'}
                         </dd>
                       </div>
                       <div className="col-span-2">
-                        <dt className="text-[#64748B]">最近修改人 / 时间</dt>
-                        <dd className="mt-0.5 font-mono-tabular text-[#334155]">
+                        <dt className="text-ink-3">最近修改人 / 时间</dt>
+                        <dd className="mt-0.5 font-mono-tabular text-ink-2">
                           {selectedFeature.properties.modified_by?.username ?? 'AI 模型'} ·{' '}
                           {selectedFeature.properties.modified_at.slice(0, 19).replace('T', ' ')}
                         </dd>
                       </div>
                       {selectedFeature.properties.reason && (
                         <div className="col-span-2">
-                          <dt className="text-[#64748B]">最近修改原因</dt>
-                          <dd className="mt-0.5 text-[#334155] leading-relaxed">
+                          <dt className="text-ink-3">最近修改原因</dt>
+                          <dd className="mt-0.5 text-ink-2 leading-relaxed">
                             {selectedFeature.properties.reason}
                           </dd>
                         </div>
@@ -1603,114 +1970,69 @@ export function MapEditorPage() {
                     </dl>
 
                     {USE_MOCK && (
-                      <div className="text-[11px] text-[#64748B] leading-relaxed">
+                      <div className="text-[11px] text-ink-3 leading-relaxed">
                         注：当前面积数值来自 Mock 演示接口；接入后端后统一由 PostGIS{' '}
                         <span className="font-mono-tabular">WGS84</span> 椭球计算面积。
                       </div>
                     )}
 
-                    {/* Class Edit Form (only if editAllowed) */}
-                    {editAllowed ? (
-                      <div className="space-y-3 pt-1">
-                        <div>
-                          <div className="font-medium text-[#111827] mb-2">修正地表类别</div>
-                          <div className="grid grid-cols-2 gap-1.5">
-                            {LAND_COVER_CLASSES.map((cls) => {
-                              const active = draftClassId === cls.class_id;
-                              return (
-                                <button
-                                  key={cls.class_id}
-                                  type="button"
-                                  onClick={() => setDraftClassId(cls.class_id)}
-                                  className={`flex items-center gap-2 px-2.5 py-1.5 rounded border text-left transition-colors cursor-pointer ${
-                                    active
-                                      ? 'border-[#1B4965] bg-[#1B4965]/8 text-[#111827] font-medium'
-                                      : 'border-[#DCE2E9] hover:bg-[#F8FAFC] text-[#334155]'
-                                  }`}
-                                >
-                                  <span
-                                    className="w-2.5 h-2.5 rounded-[2px] border shrink-0"
-                                    style={{
-                                      backgroundColor: cls.color,
-                                      borderColor: cls.borderColor,
-                                    }}
-                                  />
-                                  <span className="flex-1 truncate">{cls.label}</span>
-                                  <span className="font-mono-tabular text-[10px] text-[#94A3B8]">
-                                    {cls.class_id}
-                                  </span>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
-
-                        <div>
-                          <label
-                            htmlFor="edit-poly-reason"
-                            className="block text-[11px] font-medium text-[#475569] mb-1"
-                          >
-                            修改原因（写入版本审计日志）
-                          </label>
-                          <input
-                            id="edit-poly-reason"
-                            type="text"
-                            maxLength={200}
-                            value={draftReason}
-                            onChange={(e) => setDraftReason(e.target.value)}
-                            placeholder="例如：AI 误判加油站顶棚为裸地，改为建筑"
-                            className="w-full px-2.5 py-1.5 text-xs bg-white border border-[#CBD5E1] rounded focus:outline-none focus:border-[#1B4965]"
-                          />
-                        </div>
-
-                        <div className="flex items-center gap-2 pt-1">
-                          <button
-                            type="button"
-                            disabled={
-                              updatePolygonMutation.isPending ||
-                              (draftClassId === selectedFeature.properties.class_id &&
-                                !draftReason.trim())
-                            }
-                            onClick={() => {
-                              const fromLabel =
-                                LAND_COVER_MAP[selectedFeature.properties.class_id].label;
-                              const toLabel = LAND_COVER_MAP[draftClassId].label;
-                              updatePolygonMutation.mutate({
-                                before: selectedFeature,
-                                class_id: draftClassId,
-                                reason: draftReason.trim() || `类别修正：${fromLabel} → ${toLabel}`,
-                                label: `修改类别：${fromLabel} → ${toLabel}`,
-                              });
-                            }}
-                            className="flex-1 py-1.5 px-3 text-xs font-medium text-white bg-[#1B4965] hover:bg-[#153A50] disabled:opacity-45 rounded transition-colors cursor-pointer"
-                          >
-                            {updatePolygonMutation.isPending ? '正在保存...' : '保存类别修改'}
-                          </button>
-
-                          <button
-                            type="button"
-                            disabled={deletePolygonMutation.isPending}
-                            onClick={() =>
-                              deletePolygonMutation.mutate({
-                                feature: selectedFeature,
-                                reason: draftReason.trim() || '从属性面板删除多边形',
-                              })
-                            }
-                            className="p-1.5 text-rose-700 bg-white hover:bg-rose-50 border border-rose-200 rounded transition-colors cursor-pointer"
-                            title="删除当前地块"
-                            aria-label="删除当前地块"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="p-2.5 bg-[#F8FAFC] border border-[#DCE2E9] rounded text-[11.5px] text-[#475569] leading-relaxed">
-                        {reviewAllowed
+                    {/* 修改：几何与类别都先落草稿，点「保存修改」才一次性写库 */}
+                    <EditorModifyCard
+                      editable={editAllowed}
+                      readOnlyMessage={
+                        reviewAllowed
                           ? '当前为审核审阅模式：审核员可核查地块边界、属性与面积统计，如需修正请点击右上角“驳回”交由调查员调整。'
-                          : `当前处于只读模式（${task.status === 'done' ? '任务已终审锁定' : '当前角色无编辑权限'}），不可修改或删除多边形。`}
-                      </div>
-                    )}
+                          : `当前处于只读模式（${task.status === 'done' ? '任务已终审锁定' : '当前角色无编辑权限'}），不可修改或删除多边形。`
+                      }
+                      selectedFeature={selectedFeature}
+                      draftClassId={draftClassId}
+                      draftReason={draftReason}
+                      suggestion={draftSuggestion}
+                      geometryDirty={geometryDirty}
+                      classDirty={classDirty}
+                      dirty={draftDirty}
+                      baseVersion={baseVersion}
+                      saving={updatePolygonMutation.isPending}
+                      deleting={deletePolygonMutation.isPending}
+                      vertexCount={selectedVertexCount}
+                      vertexEditEnabled={vertexEditEnabled}
+                      vertexEditThreshold={vertexEditThreshold}
+                      onSelectClass={setDraftClassId}
+                      onReasonChange={setDraftReason}
+                      onToggleVertexEdit={() => {
+                        if (vertexEditEnabled) {
+                          setVertexEditOverride('off');
+                          return;
+                        }
+                        // 8000+ 个顶点会被渲染成上万个句柄 DOM，先让用户确认再打开。
+                        if (
+                          selectedVertexCount > 4000 &&
+                          !window.confirm(
+                            `该图斑有 ${selectedVertexCount.toLocaleString('zh-CN')} 个顶点，开启顶点编辑可能明显卡顿，确定继续？`,
+                          )
+                        ) {
+                          return;
+                        }
+                        setVertexEditOverride('on');
+                      }}
+                      onSave={saveDraft}
+                      onDiscard={discardDraft}
+                      geometryLocked={polygonSimplify > 0}
+                      onDelete={() => {
+                        if (polygonSimplify > 0) {
+                          pushToast(
+                            'warning',
+                            '当前为抽稀视图，暂不能删除',
+                            '删除后撤销需要完整轮廓，请放大到 15 级以上再删',
+                          );
+                          return;
+                        }
+                        deletePolygonMutation.mutate({
+                          feature: selectedFeature,
+                          reason: draftReason.trim() || '从属性面板删除多边形',
+                        });
+                      }}
+                    />
                   </div>
                 )}
               </div>
@@ -1720,10 +2042,10 @@ export function MapEditorPage() {
             {rightTab === 'stats' && (
               <div className="flex-1 overflow-y-auto gis-scroll p-3.5 space-y-3.5 text-xs">
                 {/* Scope Switcher */}
-                <div className="flex items-center gap-1 p-0.5 bg-[#E9EEF3] rounded">
+                <div className="flex items-center gap-1 p-0.5 bg-subtle rounded">
                   {(
                     [
-                      { id: 'task' as const, label: '整个任务' },
+                      { id: 'task' as const, label: imageId ? '当前影像' : '整个任务' },
                       { id: 'bbox' as const, label: '当前视野' },
                       { id: 'ids' as const, label: '选中地块' },
                     ] as const
@@ -1734,8 +2056,8 @@ export function MapEditorPage() {
                       onClick={() => setStatsScope(sc.id)}
                       className={`flex-1 py-1 text-[11.5px] font-medium rounded transition-colors cursor-pointer ${
                         statsScope === sc.id
-                          ? 'bg-white text-[#111827] shadow-xs'
-                          : 'text-[#475569] hover:text-[#111827]'
+                          ? 'bg-surface text-ink shadow-xs'
+                          : 'text-ink-2 hover:text-ink'
                       }`}
                     >
                       {sc.label}
@@ -1744,29 +2066,31 @@ export function MapEditorPage() {
                 </div>
 
                 {USE_MOCK && (
-                  <div className="text-[11px] text-[#71717A] leading-relaxed">
+                  <div className="text-[11px] text-ink-3 leading-relaxed">
                     注：当前为演示面积；实际作业使用后端计算的 WGS84 椭球面积。
                   </div>
                 )}
 
                 {statsScope === 'ids' && !selectedId ? (
-                  <div className="py-8 text-center text-[#64748B]">
+                  <div className="py-8 text-center text-ink-3">
                     请先在地图上单击选中一个地块以查看单地块面积统计。
                   </div>
+                ) : statsQuery.isError ? (
+                  <p role="alert" className="p-2 text-danger">{statsQuery.error.message}</p>
                 ) : statsQuery.isLoading ? (
-                  <div className="py-8 text-center text-[#64748B]">正在加载面积统计...</div>
+                  <div className="py-8 text-center text-ink-3">正在加载面积统计...</div>
                 ) : statsQuery.data ? (
                   <>
-                    <div className="grid grid-cols-2 border border-[#DCE2E9] rounded bg-[#F8FAFC] divide-x divide-[#DCE2E9]">
+                    <div className="grid grid-cols-2 border border-line rounded bg-subtle divide-x divide-line">
                       <div className="p-2.5">
-                        <div className="text-[10.5px] text-[#64748B]">总面积（亩）</div>
-                        <div className="font-mono-tabular text-base font-semibold text-[#111827] mt-0.5">
+                        <div className="text-[10.5px] text-ink-3">总面积（亩）</div>
+                        <div className="font-mono-tabular text-base font-semibold text-ink mt-0.5">
                           {statsQuery.data.total_area_mu.toFixed(2)}
                         </div>
                       </div>
                       <div className="p-2.5">
-                        <div className="text-[10.5px] text-[#64748B]">总面积（m²）</div>
-                        <div className="font-mono-tabular text-base font-semibold text-[#111827] mt-0.5">
+                        <div className="text-[10.5px] text-ink-3">总面积（m²）</div>
+                        <div className="font-mono-tabular text-base font-semibold text-ink mt-0.5">
                           {statsQuery.data.total_area_m2.toLocaleString('zh-CN', {
                             maximumFractionDigits: 1,
                           })}
@@ -1774,31 +2098,31 @@ export function MapEditorPage() {
                       </div>
                     </div>
 
-                    <div className="border border-[#DCE2E9] rounded p-2 bg-white">
-                      <div className="text-[11px] text-[#64748B] px-1 mb-1 flex justify-between">
+                    <div className="border border-line rounded p-2 bg-surface">
+                      <div className="text-[11px] text-ink-3 px-1 mb-1 flex justify-between">
                         <span>7 类面积分布（亩）</span>
                         <span className="font-mono-tabular">v{statsQuery.data.version}</span>
                       </div>
                       <MiniStatsChart stats={statsQuery.data} />
                     </div>
 
-                    <div className="border border-[#DCE2E9] rounded overflow-hidden">
+                    <div className="border border-line rounded overflow-hidden">
                       <table className="w-full text-left border-collapse text-[11px]">
                         <thead>
-                          <tr className="bg-[#F8FAFC] border-b border-[#DCE2E9] text-[#475569]">
+                          <tr className="bg-subtle border-b border-line text-ink-2">
                             <th className="py-1.5 pl-2.5 pr-1">类别</th>
                             <th className="py-1.5 px-1 text-right">块数</th>
                             <th className="py-1.5 px-1 text-right">亩</th>
                             <th className="py-1.5 pl-1 pr-2.5 text-right">占比</th>
                           </tr>
                         </thead>
-                        <tbody className="divide-y divide-[#EDF1F5] font-mono-tabular">
+                        <tbody className="divide-y divide-line font-mono-tabular">
                           {statsQuery.data.items.map((item) => {
                             const cls = LAND_COVER_MAP[item.class_id];
                             return (
                               <tr key={item.class_id}>
                                 <td className="py-1.5 pl-2.5 pr-1 font-sans">
-                                  <span className="inline-flex items-center gap-1.5 text-[#111827]">
+                                  <span className="inline-flex items-center gap-1.5 text-ink">
                                     <span
                                       className="w-2.5 h-2.5 rounded-[2px] border shrink-0"
                                       style={{
@@ -1809,13 +2133,13 @@ export function MapEditorPage() {
                                     <span>{cls.label}</span>
                                   </span>
                                 </td>
-                                <td className="py-1.5 px-1 text-right text-[#475569]">
+                                <td className="py-1.5 px-1 text-right text-ink-2">
                                   {item.polygon_count}
                                 </td>
-                                <td className="py-1.5 px-1 text-right text-[#111827]">
+                                <td className="py-1.5 px-1 text-right text-ink">
                                   {item.area_mu.toFixed(2)}
                                 </td>
-                                <td className="py-1.5 pl-1 pr-2.5 text-right text-[#475569]">
+                                <td className="py-1.5 pl-1 pr-2.5 text-right text-ink-2">
                                   {(item.ratio * 100).toFixed(1)}%
                                 </td>
                               </tr>
@@ -1832,41 +2156,41 @@ export function MapEditorPage() {
             {/* Tab 3: Version Audit Log */}
             {rightTab === 'versions' && (
               <div className="flex-1 overflow-y-auto gis-scroll p-3.5 text-xs">
-                <div className="text-[11px] text-[#71717A] mb-3 leading-relaxed">
+                <div className="text-[11px] text-ink-3 mb-3 leading-relaxed">
                   多边形每次修改生成新版本；提交与审核记录保留当前版本号。
-                  <Link className="mt-2 block font-medium text-[#0F4C81] underline" to={'/tasks/' + task.id + '/versions'}>打开版本对比与恢复</Link>
+                  <Link className="mt-2 block font-medium text-accent-ink underline" to={'/tasks/' + task.id + '/versions'}>打开版本对比与恢复</Link>
                 </div>
 
                 {versionsQuery.isLoading ? (
-                  <div className="py-6 text-center text-[#64748B]">加载版本历史...</div>
+                  <div className="py-6 text-center text-ink-3">加载版本历史...</div>
                 ) : (versionsQuery.data?.items ?? []).length === 0 ? (
-                  <div className="py-6 text-center text-[#64748B]">暂无版本记录</div>
+                  <div className="py-6 text-center text-ink-3">暂无版本记录</div>
                 ) : (
                   <ol className="space-y-2.5">
                     {(versionsQuery.data?.items ?? []).map((ver, idx) => (
                       <li
                         key={`${ver.version}-${ver.change_type}-${idx}`}
-                        className="p-2.5 border border-[#DCE2E9] rounded bg-[#F8FAFC]/60"
+                        className="p-2.5 border border-line rounded bg-subtle/60"
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <span className="font-medium text-[#111827]">
-                            <span className="font-mono-tabular text-[#1B4965] mr-1.5">
+                          <span className="font-medium text-ink">
+                            <span className="font-mono-tabular text-accent-ink mr-1.5">
                               v{ver.version}
                             </span>
                             {CHANGE_TYPE_LABELS[ver.change_type]}
                           </span>
-                          <span className="font-mono-tabular text-[10.5px] text-[#64748B]">
+                          <span className="font-mono-tabular text-[10.5px] text-ink-3">
                             {ver.polygon_count} 块
                           </span>
                         </div>
                         {ver.change_log && (
-                          <p className="text-[11.5px] text-[#475569] mt-1 leading-relaxed">
+                          <p className="text-[11.5px] text-ink-2 mt-1 leading-relaxed">
                             {ver.change_log}
                           </p>
                         )}
-                        <div className="mt-1.5 font-mono-tabular text-[10.5px] text-[#64748B] flex items-center justify-between">
+                        <div className="mt-1.5 font-mono-tabular text-[10.5px] text-ink-3 flex items-center justify-between">
                           <span>{ver.changed_by?.username ?? 'AI 推理服务'}</span>
-                          <span>{formatTimeShort(ver.changed_at)}</span>
+                          <span>{formatMonthDayTime(ver.changed_at)}</span>
                         </div>
                       </li>
                     ))}
@@ -1883,6 +2207,7 @@ export function MapEditorPage() {
         open={Boolean(pendingDrawGeom)}
         defaultClassId={2}
         submitting={createPolygonMutation.isPending}
+        topInset={TOP_BAR_HEIGHT}
         onCancel={() => setPendingDrawGeom(null)}
         onConfirm={(classId, reason) => {
           if (!pendingDrawGeom) return;
@@ -1894,10 +2219,26 @@ export function MapEditorPage() {
         }}
       />
 
+      {/* Batch delete reason -> POST /tasks/{id}/polygons/batch (action=delete) */}
+      <InputDialog
+        open={batchDeleteOpen}
+        title={`批量删除 ${batchIds.size} 个图斑`}
+        description="删除会生成一个新版本，历史版本仍可回退；原因会写进版本记录供审核追溯。"
+        label="删除原因（可留空，≤200 字）"
+        placeholder="例如：AI 把同一栋楼切成了多块，人工合并前先清理碎块"
+        confirmText="确认删除"
+        variant="danger"
+        submitting={batchMutation.isPending}
+        topInset={TOP_BAR_HEIGHT}
+        onClose={() => setBatchDeleteOpen(false)}
+        onSubmit={confirmBatchDelete}
+      />
+
       {/* Submit / Approve / Reject Workflow Dialog */}
       <ReviewActionDialog
         mode={reviewDialogMode}
         submitting={reviewWorkflowMutation.isPending}
+        topInset={TOP_BAR_HEIGHT}
         onCancel={() => setReviewDialogMode(null)}
         onConfirm={(comment) => {
           if (!reviewDialogMode) return;

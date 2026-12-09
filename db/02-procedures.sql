@@ -27,6 +27,7 @@ DECLARE
     v_class    smallint;
     v_conf     real;
     v_source   text;
+    v_image    uuid;
     v_old      polygons%ROWTYPE;
     v_other    polygons%ROWTYPE;
     v_diff     geometry;
@@ -63,7 +64,7 @@ BEGIN
             ELSE
                 RAISE EXCEPTION 'GEOMETRY_INVALID';
             END IF;
-            IF ST_IsEmpty(v_geom) OR NOT ST_IsValid(v_geom) THEN
+            IF v_geom IS NULL OR ST_IsEmpty(v_geom) OR NOT ST_IsValid(v_geom) THEN
                 RAISE EXCEPTION 'GEOMETRY_INVALID';
             END IF;
 
@@ -80,6 +81,29 @@ BEGIN
                 RAISE EXCEPTION 'VALIDATION_ERROR';
             END IF;
 
+            IF v_kind = 'create' THEN
+                v_image := (v_op->>'image_id')::uuid;
+                IF v_image IS NOT NULL THEN
+                    IF NOT EXISTS (SELECT 1 FROM images WHERE task_id=p_task_id AND id=v_image) THEN
+                        RAISE EXCEPTION 'VALIDATION_ERROR:所选影像不属于当前任务';
+                    END IF;
+                ELSE
+                    SELECT CASE WHEN count(*)=1 THEN (array_agg(id))[1] END INTO v_image
+                    FROM images WHERE task_id=p_task_id AND ST_Covers(ST_Expand(bbox,0.0000001),v_geom);
+                END IF;
+                IF v_image IS NOT NULL THEN
+                    INSERT INTO polygon_image_sources(feature_id,task_id,image_id)
+                    VALUES (v_fid,p_task_id,v_image);
+                END IF;
+            ELSE
+                SELECT image_id INTO v_image FROM polygon_image_sources WHERE feature_id=v_fid;
+            END IF;
+            IF v_image IS NOT NULL AND v_op ? 'geometry' AND v_source<>'ai' AND NOT EXISTS (
+                SELECT 1 FROM images WHERE id=v_image AND ST_Covers(ST_Expand(bbox,0.0000001),v_geom)
+            ) THEN
+                RAISE EXCEPTION 'VALIDATION_ERROR:图斑超出所属影像范围，请在影像边界内绘制';
+            END IF;
+
             INSERT INTO polygons (id, feature_id, task_id, class_id, confidence, source,
                                   geometry, valid_from, valid_to, reason, modified_by, modified_at)
             VALUES (gen_random_uuid(), v_fid, p_task_id, v_class, v_conf, v_source,
@@ -90,6 +114,8 @@ BEGIN
                 FOR v_other IN
                     SELECT * FROM polygons
                      WHERE task_id = p_task_id AND valid_to IS NULL AND feature_id <> v_fid
+                       AND (SELECT s.image_id FROM polygon_image_sources s WHERE s.feature_id=polygons.feature_id)
+                           IS NOT DISTINCT FROM v_image
                        AND ST_Intersects(geometry, v_geom) AND NOT ST_Touches(geometry, v_geom)
                      FOR UPDATE
                 LOOP

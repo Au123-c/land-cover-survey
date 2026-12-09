@@ -9,24 +9,31 @@ import type { ImageItem, Task } from '../types/api';
 import { bboxToLeafletBounds } from '../utils/geo';
 import './ChangeImageryCompare.css';
 
+function token(name: string): string {
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+}
+
 interface ChangeImageryCompareProps {
   baseline: Task;
   comparison: Task;
+  baselineImageId?: string;
+  comparisonImageId?: string;
   scope: Surface;
   focus?: Surface;
   children?: ReactNode;
+  periodLayers?: { baseline: ReactNode; comparison: ReactNode };
 }
 
 const fitOptions = { padding: [28, 28] as [number, number], maxZoom: 21, animate: false };
 
-function useImagery(taskId: string, scopeBounds: LatLngBounds) {
+function useImagery(taskId: string, scopeBounds: LatLngBounds, imageId?: string) {
   const query = useQuery({ queryKey: ['images', taskId], queryFn: () => imagesApi.list(taskId) });
   const images = useMemo(() => {
     if (!scopeBounds.isValid()) return [];
-    return query.data?.items.filter(({ bbox: [west, south, east, north] }) =>
-      west <= scopeBounds.getEast() && east >= scopeBounds.getWest()
+    return query.data?.items.filter(({ id, bbox: [west, south, east, north] }) =>
+      (!imageId || id === imageId) && west <= scopeBounds.getEast() && east >= scopeBounds.getWest()
         && south <= scopeBounds.getNorth() && north >= scopeBounds.getSouth()) ?? [];
-  }, [query.data, scopeBounds]);
+  }, [imageId, query.data, scopeBounds]);
   const [previews, setPreviews] = useState<{ images: ImageItem[]; urls: Record<string, string | null> }>();
   const urls = previews?.images === images ? previews.urls : {};
 
@@ -99,14 +106,14 @@ function FitComparison({ scopeBounds, focus }: { scopeBounds: LatLngBounds; focu
   return null;
 }
 
-export function ChangeImageryCompare({ baseline, comparison, scope, focus, children }: ChangeImageryCompareProps) {
+export function ChangeImageryCompare({ baseline, comparison, baselineImageId, comparisonImageId, scope, focus, children, periodLayers }: ChangeImageryCompareProps) {
   const [split, setSplit] = useState(50);
   const sliderId = useId();
   const map = useRef<LeafletMap>(null);
   const frame = useRef<HTMLDivElement>(null);
   const scopeBounds = useMemo(() => geoJSON(scope).getBounds(), [scope]);
-  const before = useImagery(baseline.id, scopeBounds);
-  const after = useImagery(comparison.id, scopeBounds);
+  const before = useImagery(baseline.id, scopeBounds, baselineImageId);
+  const after = useImagery(comparison.id, scopeBounds, comparisonImageId);
 
   const setSplitFromPointer = useCallback((clientX: number) => {
     const box = frame.current?.getBoundingClientRect();
@@ -119,7 +126,7 @@ export function ChangeImageryCompare({ baseline, comparison, scope, focus, child
     setSplitFromPointer(event.clientX);
   }
 
-  if (!scopeBounds.isValid()) return <p className="text-sm text-slate-600">共同范围暂无可定位的几何。</p>;
+  if (!scopeBounds.isValid()) return <p className="text-sm text-ink-2">共同范围暂无可定位的几何。</p>;
   return <div className="imagery-compare">
     <div ref={frame} className="imagery-compare-frame" style={{ '--compare-split': `${split}%` } as CSSProperties}>
       <MapContainer ref={map} bounds={scopeBounds} boundsOptions={fitOptions} maxZoom={23} zoomSnap={0.25}
@@ -135,9 +142,19 @@ export function ChangeImageryCompare({ baseline, comparison, scope, focus, child
           {after.images.map((image) => after.urls[image.id] && <ImageOverlay key={image.id}
             url={after.urls[image.id]!} bounds={bboxToLeafletBounds(image.bbox)} />)}
         </Pane>
+        {periodLayers && <>
+          <Pane name="swipe-baseline-parcels" style={{ zIndex: 420, pointerEvents: 'none', clipPath: 'inset(0 100% 0 0)' }}>
+            <PaneClip name="swipe-baseline-parcels" side="left" split={split} />
+            {periodLayers.baseline}
+          </Pane>
+          <Pane name="swipe-comparison-parcels" style={{ zIndex: 421, pointerEvents: 'none', clipPath: 'inset(0 100% 0 0)' }}>
+            <PaneClip name="swipe-comparison-parcels" side="right" split={split} />
+            {periodLayers.comparison}
+          </Pane>
+        </>}
         <ScaleControl position="bottomleft" imperial={false} />
         {children ?? <GeoJSON data={scope} interactive={false}
-          style={{ color: '#f1f5f9', dashArray: '6 5', fill: false, weight: 2 }} />}
+          style={{ color: token('--gis-on-accent'), dashArray: '6 5', fill: false, weight: 2 }} />}
         <FitComparison scopeBounds={scopeBounds} focus={focus} />
       </MapContainer>
       <div aria-hidden="true" className="imagery-compare-period imagery-compare-period-before">基期影像</div>

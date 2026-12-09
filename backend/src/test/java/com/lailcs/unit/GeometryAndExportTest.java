@@ -112,7 +112,7 @@ class GeometryAndExportTest {
 
     private FeatureRow row(int classId, String wktGeomJson) {
         return new FeatureRow(UUID.randomUUID(), classId, 0.93, "manual", 171128.53,
-                2, "manual edit", OffsetDateTime.now(), null, null, wktGeomJson);
+                2, "manual edit", OffsetDateTime.now(), null, null, wktGeomJson, null);
     }
 
     @Test

@@ -17,6 +17,7 @@ import java.util.UUID;
 public class LandChangeCaseRepository {
     public record Summary(UUID id, String title, UUID baselineTaskId, String baselineTaskName,
                           UUID comparisonTaskId, String comparisonTaskName,
+                          UUID baselineImageId, String baselineImageName, UUID comparisonImageId, String comparisonImageName,
                           int baselineVersion, int comparisonVersion, int baselineScopeRevision,
                           int comparisonScopeRevision, double minAreaM2, double changedAreaM2,
                           OffsetDateTime createdAt, String createdBy) {}
@@ -25,6 +26,10 @@ public class LandChangeCaseRepository {
     private static final String FIELDS = """
             SELECT c.id, c.title, c.baseline_task_id, b.name AS baseline_task_name,
                    c.comparison_task_id, p.name AS comparison_task_name, c.baseline_version,
+                   (c.snapshot->>'baseline_image_id')::uuid AS baseline_image_id,
+                   c.snapshot->>'baseline_image_name' AS baseline_image_name,
+                   (c.snapshot->>'comparison_image_id')::uuid AS comparison_image_id,
+                   c.snapshot->>'comparison_image_name' AS comparison_image_name,
                    c.comparison_version, c.baseline_scope_revision, c.comparison_scope_revision,
                    c.min_area_m2, (c.snapshot->>'changed_area_m2')::double precision AS changed_area_m2,
                    c.created_at, u.username AS created_by
@@ -40,6 +45,8 @@ public class LandChangeCaseRepository {
             rs.getObject("id", UUID.class), rs.getString("title"),
             rs.getObject("baseline_task_id", UUID.class), rs.getString("baseline_task_name"),
             rs.getObject("comparison_task_id", UUID.class), rs.getString("comparison_task_name"),
+            rs.getObject("baseline_image_id", UUID.class), rs.getString("baseline_image_name"),
+            rs.getObject("comparison_image_id", UUID.class), rs.getString("comparison_image_name"),
             rs.getInt("baseline_version"), rs.getInt("comparison_version"),
             rs.getInt("baseline_scope_revision"), rs.getInt("comparison_scope_revision"),
             rs.getDouble("min_area_m2"), rs.getDouble("changed_area_m2"),

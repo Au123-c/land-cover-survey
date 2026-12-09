@@ -102,8 +102,10 @@ public class InferenceService {
         String selectedModel = model == null ? props.getDefaultModel() : model;
         for (ImageRow img : targets) {
             UUID inferenceId = UUID.randomUUID();
+            // 学习型模型现在也支持 tta（inference 侧对四个翻转做概率平均），所以原样透传；
+            // 规则法分支忽略该开关。
             inferences.insert(inferenceId, task.id(), img.id(), batchId,
-                    selectedModel, !learned && tta, img.patchesCount());
+                    selectedModel, tta, img.patchesCount());
             ids.add(inferenceId);
             patchesTotal += img.patchesCount();
         }
@@ -229,6 +231,7 @@ public class InferenceService {
                     op.put("class_id", classId);
                     op.set("geometry", geometry);
                     op.put("source", "ai");
+                    op.put("image_id", row.imageId().toString());
                     if (confidence != null) {
                         op.put("confidence", confidence);
                     }

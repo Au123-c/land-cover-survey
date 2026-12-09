@@ -1,4 +1,4 @@
-import type { ClassId, Role, Task, TaskStatus, User, VersionChangeType } from '../types/api';
+import type { ClassId, Task, TaskStatus, User, VersionChangeType } from '../types/api';
 
 export interface LandCoverClassMeta {
   class_id: ClassId;
@@ -45,42 +45,42 @@ export const TASK_STATUS_META: Record<TaskStatus, TaskStatusMeta> = {
     status: 'pending',
     label: '待上传',
     glyph: '○',
-    textClass: 'text-slate-600',
+    textClass: 'text-ink-2',
     description: '刚创建，尚未上传正射影像',
   },
   uploading: {
     status: 'uploading',
     label: '待分析',
     glyph: '◐',
-    textClass: 'text-[#0E5A8A]',
+    textClass: 'text-accent-ink',
     description: '已有影像，可继续上传或启动 AI 分割',
   },
   inferring: {
     status: 'inferring',
     label: '分析中',
     glyph: '◔',
-    textClass: 'text-amber-700',
+    textClass: 'text-warning',
     description: 'AI 切片推理与矢量化进行中',
   },
   reviewing: {
     status: 'reviewing',
     label: '待审核',
     glyph: '●',
-    textClass: 'text-teal-700',
+    textClass: 'text-accent-ink',
     description: '推理已完成，支持地图修正与审核流转',
   },
   done: {
     status: 'done',
     label: '已完成',
     glyph: '✓',
-    textClass: 'text-emerald-700',
+    textClass: 'text-success',
     description: '审核已通过，成果锁定可统计导出',
   },
   failed: {
     status: 'failed',
     label: '分析失败',
     glyph: '✕',
-    textClass: 'text-rose-700',
+    textClass: 'text-danger',
     description: 'AI 推理异常，可检查影像后重试',
   },
 };
@@ -94,11 +94,6 @@ export const TASK_STATUS_ORDER: readonly TaskStatus[] = [
   'failed',
 ] as const;
 
-export const ROLE_LABELS: Record<Role, string> = {
-  surveyor: '调查员',
-  reviewer: '审核员',
-  admin: '管理员',
-};
 
 export const CHANGE_TYPE_LABELS: Record<VersionChangeType, string> = {
   ai_infer: 'AI 推理入库',
@@ -147,6 +142,9 @@ export function canReviewTask(task: Task, user: User | null): boolean {
 export function canDeleteTask(task: Task, user: User | null): boolean {
   if (!user) return false;
   if (task.status === 'inferring') return false;
+  // 已审核通过的任务是交付成果，后端 delete_task 只放行 pending/uploading/reviewing/failed，
+  // 这里必须同口径，否则按钮点下去只会收到 422「只能归档」。
+  if (task.status === 'done') return false;
   return isTaskOwner(task, user) || user.role === 'admin';
 }
 

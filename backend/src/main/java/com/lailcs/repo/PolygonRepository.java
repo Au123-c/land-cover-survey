@@ -22,7 +22,7 @@ public class PolygonRepository {
     /** 查询某一版本快照用的一行。 */
     public record FeatureRow(UUID featureId, int classId, Double confidence, String source, double areaM2,
                              int validFrom, String reason, java.time.OffsetDateTime modifiedAt,
-                             UUID modById, String modByUsername, String geomJson) {
+                             UUID modById, String modByUsername, String geomJson, UUID imageId) {
     }
 
     /** 存储过程 sp_commit_version 的返回。 */
@@ -44,7 +44,7 @@ public class PolygonRepository {
             rs.getObject("modified_at", java.time.OffsetDateTime.class),
             rs.getObject("mod_by_id", UUID.class),
             rs.getString("mod_by_username"),
-            rs.getString("geom_json"));
+            rs.getString("geom_json"), rs.getObject("image_id", UUID.class));
 
     private final JdbcTemplate jdbc;
 
@@ -54,19 +54,58 @@ public class PolygonRepository {
 
     /** 取某版本的有效图斑（可选 bbox 相交、类别过滤）。 */
     public List<FeatureRow> listByVersion(UUID taskId, int version, double[] bbox, List<Integer> classIds) {
+        return listByVersion(taskId, version, bbox, classIds, 0, 0);
+    }
+
+    /**
+     * 取某版本的有效图斑，支持"简化 + 截断"以控制响应体大小。
+     *
+     * <p>为什么需要：一景 8000×6000 航片做 512 切片分割，图斑可以达到两三万个，
+     * 每个图斑几百个顶点的 GeoJSON 一次就是几十 MB —— 浏览器和 Leaflet 都会卡死。
+     * {@code simplifyMeters} 用 {@code ST_SimplifyPreserveTopology}（保证不自相交），
+     * {@code limit} 只是兜底保护，前端应配合 bbox 分块拉取。</p>
+     *
+     * @param simplifyMeters 简化容差（米，按 3857 近似）；≤ 0 表示不简化
+     * @param limit          最多返回多少条；≤ 0 表示不限
+     */
+    public List<FeatureRow> listByVersion(UUID taskId, int version, double[] bbox, List<Integer> classIds,
+                                          double simplifyMeters, int limit) {
+        return listByVersion(taskId, version, bbox, classIds, simplifyMeters, limit, null);
+    }
+
+    public List<FeatureRow> listByVersion(UUID taskId, int version, double[] bbox, List<Integer> classIds,
+                                          double simplifyMeters, int limit, UUID imageId) {
+        if (imageId != null) jdbc.queryForObject("SELECT fn_require_image_scope(?, ?, ?)", Boolean.class, taskId, imageId, version);
         List<Object> args = new ArrayList<>(List.of(taskId, version, version));
         StringBuilder sql = new StringBuilder("""
-                SELECT p.feature_id, p.class_id, p.confidence, p.source,
+                SELECT p.feature_id, p.class_id, p.confidence, p.source, src.image_id,
                        ROUND(fn_area_m2(p.geometry)::numeric, 2)::float8 AS area_m2,
                        p.valid_from, p.reason, p.modified_at,
                        u.id AS mod_by_id, u.username AS mod_by_username,
-                       ST_AsGeoJSON(p.geometry, 7)::text AS geom_json
+                """);
+        // 简化只作用于下发的几何；面积仍按原始几何算，避免"看得见的多边形"和"统计出来的面积"对不上
+        if (simplifyMeters > 0) {
+            sql.append("""
+                       ST_AsGeoJSON(
+                           ST_Transform(ST_SimplifyPreserveTopology(ST_Transform(p.geometry, 3857), ?), 4326), 7
+                       )::text AS geom_json
+                    """);
+            args.add(0, simplifyMeters);
+        } else {
+            sql.append("       ST_AsGeoJSON(p.geometry, 7)::text AS geom_json\n");
+        }
+        sql.append("""
                 FROM polygons p
+                LEFT JOIN polygon_image_sources src ON src.feature_id=p.feature_id
                 LEFT JOIN users u ON u.id = p.modified_by
                 WHERE p.task_id = ?::uuid
                   AND p.valid_from <= ?
                   AND (p.valid_to IS NULL OR p.valid_to > ?)
                 """);
+        if (imageId != null) {
+            sql.append(" AND src.image_id = ?");
+            args.add(imageId);
+        }
         if (bbox != null) {
             sql.append(" AND ST_Intersects(p.geometry, ST_MakeEnvelope(?, ?, ?, ?, 4326))");
             args.add(bbox[0]);
@@ -79,18 +118,23 @@ public class PolygonRepository {
             args.add(toPgIntArray(classIds));
         }
         sql.append(" ORDER BY p.feature_id");
+        if (limit > 0) {
+            sql.append(" LIMIT ?");
+            args.add(limit);
+        }
         return jdbc.query(sql.toString(), MAP, args.toArray());
     }
 
     /** 单个要素（写操作返回体里要用）。 */
     public Optional<FeatureRow> findCurrent(UUID featureId) {
         return jdbc.query("""
-                SELECT p.feature_id, p.class_id, p.confidence, p.source,
+                SELECT p.feature_id, p.class_id, p.confidence, p.source, src.image_id,
                        ROUND(fn_area_m2(p.geometry)::numeric, 2)::float8 AS area_m2,
                        p.valid_from, p.reason, p.modified_at,
                        u.id AS mod_by_id, u.username AS mod_by_username,
                        ST_AsGeoJSON(p.geometry, 7)::text AS geom_json
                 FROM polygons p
+                LEFT JOIN polygon_image_sources src ON src.feature_id=p.feature_id
                 LEFT JOIN users u ON u.id = p.modified_by
                 WHERE p.feature_id = ? AND p.valid_to IS NULL
                 """, MAP, featureId).stream().findFirst();

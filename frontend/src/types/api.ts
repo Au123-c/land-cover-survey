@@ -98,6 +98,52 @@ export interface Task {
   last_review: ReviewRecord | null;
   created_at: ISODateTime;
   updated_at: ISODateTime;
+  /** [加固] 分配人账号（显示名，真身是 assignee_id） */
+  assignee_id?: UUID | null;
+  /** [加固] 软删除时间；null 表示不在回收站 */
+  deleted_at?: ISODateTime | null;
+  /** [加固] 归档时间（已交付成果下架用，不走删除） */
+  archived_at?: ISODateTime | null;
+}
+
+/** [加固] 回收站条目：任务本体 + 删除审计信息 */
+export interface TrashTask {
+  task: Task;
+  deleted_at: ISODateTime;
+  delete_reason: string | null;
+  deleted_by: UserBrief | null;
+}
+
+/** [加固] 审计日志条目 */
+export interface AuditLogEntry {
+  id: number;
+  at: ISODateTime;
+  actor_id: UUID | null;
+  actor_username: string | null;
+  action: string;
+  target_type: string | null;
+  target_id: UUID | null;
+  status: number | null;
+  ip: string | null;
+  request_id: string | null;
+  detail: unknown;
+}
+
+/** [加固] 批量赋类/删除的请求体 */
+export interface PolygonBatchRequest {
+  base_version: number;
+  action: 'classify' | 'delete';
+  feature_ids: UUID[];
+  class_id?: ClassId;
+  reason?: string | null;
+}
+
+/** [加固] 批量写入结果（一个版本、处理条数、受影响图斑） */
+export interface BatchWriteResponse {
+  version: number;
+  processed: number;
+  affected_ids: UUID[];
+  features: PolygonFeature[];
 }
 
 export interface CreateTaskRequest {
@@ -142,6 +188,25 @@ export interface ImageItem {
   /** Optional client-side georeferencing provenance (non-breaking with backend contract) */
   geo_source?: 'geotiff' | 'exif_gps' | 'mock_grid';
   geo_note?: string;
+  /** 辐射归一化（后端 /harmonize 写入；历史数据无这些字段，故全部可选） */
+  harmonized?: boolean;
+  mean_luma?: number | null;
+  radiometry_method?: string | null;
+  radiometry_reference?: UUID | null;
+}
+
+export interface HarmonizeRequest {
+  reference_task_id: UUID;
+  method: 'histogram_match';
+}
+
+export interface HarmonizeResult {
+  images: ImageItem[];
+  method: string;
+  gain: number;
+  offset: number;
+  reference_task_id: UUID;
+  normalized: number;
 }
 
 export interface ImageUploadFailure {
@@ -206,6 +271,7 @@ export interface Progress {
 }
 
 export interface PolygonProperties {
+  image_id?: UUID | null;
   id: UUID;
   class_id: ClassId;
   confidence: number | null;
@@ -234,6 +300,7 @@ export interface PolygonCollection {
 }
 
 export interface CreatePolygonRequest {
+  image_id?: UUID | null;
   base_version: number;
   class_id: ClassId;
   geometry: Polygon | MultiPolygon;
@@ -279,7 +346,7 @@ export interface StatsItem {
 export interface Stats {
   task_id: UUID;
   version: number;
-  scope: 'task' | 'bbox' | 'ids';
+  scope: 'task' | 'bbox' | 'ids' | 'image';
   total_area_m2: number;
   total_area_mu: number;
   items: StatsItem[];
@@ -334,4 +401,40 @@ export interface ReviewIssue {
   fixed_at: ISODateTime | null;
   resolved_by: UserBrief | null;
   resolved_at: ISODateTime | null;
+  /** manual = 审核员人工提出；quality_gate = 基期自检自动生成（只提示、不阻断） */
+  source?: 'manual' | 'quality_gate';
+  severity?: 'info' | 'warning' | 'severe';
+  rule_code?: string | null;
+  /** 锚定图斑的模型置信度（审核队列按它排序，先看最没把握的）；无锚定时为 null */
+  confidence?: number | null;
+}
+
+/** 基期自检的一条发现（对应后端 QualityFinding） */
+export interface QualityFinding {
+  rule_code: string;
+  severity: 'info' | 'warning' | 'severe';
+  description: string;
+  metric: number | null;
+  feature_id: UUID | null;
+  point: [number, number];
+  issue_id: UUID | null;
+}
+
+export interface QualitySummary {
+  severe: number;
+  warning: number;
+  info: number;
+  checked: number;
+  coverage_ratio: number;
+  weighted_confidence: number;
+}
+
+/** POST /tasks/{id}/quality-gate 的返回：跑一次自检的报告 */
+export interface QualityGateReport {
+  task_id: UUID;
+  version: number;
+  ran_at: ISODateTime;
+  summary: QualitySummary;
+  findings: QualityFinding[];
+  open_by_source: Record<string, number>;
 }

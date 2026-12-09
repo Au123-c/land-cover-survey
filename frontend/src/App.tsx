@@ -16,12 +16,14 @@ import { SurveyChangePage } from './pages/SurveyChangePage';
 import { BuildingExtractionPage } from './pages/BuildingExtractionPage';
 import { FieldChecksPage } from './pages/FieldChecksPage';
 import { FieldDispatchBoardPage } from './pages/FieldDispatchBoardPage';
-import { OperationsOverviewPage } from './pages/OperationsOverviewPage';
 import { DeliveryCenterPage } from './pages/DeliveryCenterPage';
 import { AdminArchivePage } from './pages/AdminArchivePage';
 import { AdminSettingsPage } from './pages/AdminSettingsPage';
 import { PhaseTwoPlaceholderPage } from './pages/PhaseTwoPlaceholderPage';
+import { RecycleBinPage } from './pages/RecycleBinPage';
+import { AuditLogPage } from './pages/AuditLogPage';
 import { useAuthStore } from './stores/authStore';
+import { ErrorBoundary } from './components/ErrorBoundary';
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -107,7 +109,9 @@ export default function App() {
   return (
     <QueryClientProvider client={queryClient}>
       <BrowserRouter>
-        <Routes>
+        {/* 最外层兜底：连 AppShell 都没渲染成功（例如登录页异常）时也不白屏。 */}
+        <ErrorBoundary>
+          <Routes>
           {/* App Landing / Home Page: Dedicated Login & Identity Entry */}
           <Route path="/" element={<LoginPage />} />
           <Route path="/login" element={<LoginPage />} />
@@ -183,7 +187,10 @@ export default function App() {
           <Route path="/field-checks" element={<RequireAuth><AppShell><FieldChecksPage /></AppShell></RequireAuth>} />
           <Route path="/field-dispatch" element={<RequireAuth><AppShell><FieldDispatchBoardPage /></AppShell></RequireAuth>} />
           <Route path="/deliveries" element={<RequireAuth><AppShell><DeliveryCenterPage /></AppShell></RequireAuth>} />
-          <Route path="/operations" element={<RequireAuth><AppShell><OperationsOverviewPage /></AppShell></RequireAuth>} />
+          <Route path="/operations" element={<Navigate to="/tasks" replace />} />
+          <Route path="/trash" element={<RequireAuth><AppShell><RecycleBinPage /></AppShell></RequireAuth>} />
+          <Route path="/audit" element={<RequireAuth><AppShell><AuditLogPage /></AppShell></RequireAuth>} />
+          <Route path="/board" element={<Navigate to="/tasks" replace />} />
 
           {/* Batch Aerial Imagery Upload & Model Inference Pipeline */}
           <Route
@@ -271,6 +278,7 @@ export default function App() {
             }
           />
         </Routes>
+        </ErrorBoundary>
         <ToastContainer />
       </BrowserRouter>
     </QueryClientProvider>

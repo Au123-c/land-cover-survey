@@ -5,6 +5,7 @@ import type { ClassId, UUID } from '../types/api';
 export const MAX_UNDO_STEPS = 30; // 契约硬约束：历史栈至少 20 步
 
 export interface PolygonSnapshot {
+  image_id?: UUID | null;
   id: UUID;
   class_id: ClassId;
   geometry: Polygon | MultiPolygon;
@@ -22,6 +23,8 @@ export type UndoOperation =
       label: string;
       before: PolygonSnapshot;
       after: PolygonSnapshot;
+      /** 这次修改是否包含几何：只改类别时回滚不能再把几何写一遍（缩远时是抽稀轮廓） */
+      geometryChanged?: boolean;
     }
   | {
       type: 'delete';

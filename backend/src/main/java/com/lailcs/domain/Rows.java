@@ -20,18 +20,42 @@ public final class Rows {
                           String displayName, boolean active, OffsetDateTime createdAt) {
     }
 
-    /** tasks 表；bbox 为 null 表示还没有影像。 */
-    public record TaskRow(UUID id, String name, String description, String assignee, LocalDate deadline,
-                          String status, UUID ownerId, int currentVersion,
+    /**
+     * tasks 表；bbox 为 null 表示还没有影像。
+     *
+     * <p>{@code assignee} 是显示名缓存，{@code assigneeId} 才是外键真身（见 db/09-hardening.sql）；
+     * {@code deletedAt} 非空表示在回收站里，{@code archivedAt} 非空表示审核通过后被冻结。</p>
+     */
+    public record TaskRow(UUID id, String name, String description, String assignee, UUID assigneeId,
+                          LocalDate deadline, String status, UUID ownerId, int currentVersion,
                           Double minLon, Double minLat, Double maxLon, Double maxLat,
+                          OffsetDateTime deletedAt, String deleteReason, UUID deletedBy,
+                          OffsetDateTime archivedAt,
                           OffsetDateTime createdAt, OffsetDateTime updatedAt) {
+
+        /** 是否在回收站里。 */
+        public boolean deleted() {
+            return deletedAt != null;
+        }
+
+        /** 是否已归档（审核通过、冻结成果）。 */
+        public boolean archived() {
+            return archivedAt != null;
+        }
     }
 
     /** images 表。 */
     public record ImageRow(UUID id, UUID taskId, String filename, String filePath, String previewPath,
                            long sizeBytes, int width, int height, String crs, Double resolutionM,
                            Double minLon, Double minLat, Double maxLon, Double maxLat,
-                           int patchesCount, String capturedAt, OffsetDateTime createdAt) {
+                           int patchesCount, String capturedAt, Double meanLuma,
+                           OffsetDateTime harmonizedAt, String radiometryMethod, UUID radiometryReference,
+                           OffsetDateTime createdAt) {
+
+        /** 是否已做过像素级辐射归一化（前端据此显示徽章）。 */
+        public boolean harmonized() {
+            return harmonizedAt != null;
+        }
     }
 
     /** inferences 表；percent 由 patches_done / patches_total 现算，不落库。 */
@@ -63,6 +87,8 @@ public final class Rows {
                                  boolean blocking, String fixNote, Integer fixedVersion,
                                  UUID raisedById, String raisedBy, OffsetDateTime raisedAt,
                                  UUID fixedById, String fixedBy, OffsetDateTime fixedAt,
-                                 UUID resolvedById, String resolvedBy, OffsetDateTime resolvedAt) {
+                                 UUID resolvedById, String resolvedBy, OffsetDateTime resolvedAt,
+                                 String source, String severity, String ruleCode,
+                                 Double anchoredConfidence) {
     }
 }

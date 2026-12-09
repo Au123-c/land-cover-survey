@@ -19,6 +19,31 @@ $inferenceJar = Join-Path $project 'inference/target/lailcs-inference.jar'
 $pgPort = 55432
 $redisPort = 6379
 
+$databaseName = 'lailcs'
+$redisDatabase = 0
+$appData = Join-Path $runtime 'data'
+$jwtPath = Join-Path $runtime 'jwt-secret'
+$backendOptions = @()
+$demoProfilePath = Join-Path $runtime 'active-demo-profile.json'
+$useDemoProfile = Test-Path -LiteralPath $demoProfilePath -PathType Leaf
+if ($useDemoProfile) {
+    $profile = Get-Content -LiteralPath $demoProfilePath -Raw -Encoding utf8 | ConvertFrom-Json
+    if ($profile.database -notmatch '^lailcs_demo_\d{8}(_\d{6})?$' -or $profile.directory -notmatch '^run-\d{6}$' -or
+        [int]$profile.redisDatabase -lt 2 -or [int]$profile.redisDatabase -gt 15) {
+        throw 'Invalid local demo profile.'
+    }
+    $demoRoot = Join-Path (Split-Path -Parent $runtime) 'demo-reset'
+    $demoPath = Join-Path $demoRoot $profile.directory
+    $appData = Join-Path $demoPath 'data'
+    $jwtPath = Join-Path $demoPath 'jwt-secret'
+    if (!(Test-Path -LiteralPath $appData -PathType Container) -or !(Test-Path -LiteralPath $jwtPath -PathType Leaf)) {
+        throw 'Local demo data or session key is missing.'
+    }
+    $databaseName = [string]$profile.database
+    $redisDatabase = [int]$profile.redisDatabase
+    $backendOptions = @('--app.seed-enabled=false')
+}
+
 function Assert-LocalFile([string]$path) {
     if (!(Test-Path -LiteralPath $path -PathType Leaf)) {
         throw "Missing local runtime file: $path"
@@ -111,11 +136,12 @@ $previousPgPassword = $env:PGPASSWORD
 try {
     $env:PGPASSWORD = $env:DB_PASSWORD
     $pgConnection = @('-h', '127.0.0.1', '-p', "$pgPort", '-U', 'lailcs', '-w')
-    $databasePresent = & (Join-Path $pgBin 'psql.exe') @pgConnection -d postgres -At -c "SELECT 1 FROM pg_database WHERE datname='lailcs'"
+    $databasePresent = & (Join-Path $pgBin 'psql.exe') @pgConnection -d postgres -At -c "SELECT 1 FROM pg_database WHERE datname='$databaseName'"
     if ($LASTEXITCODE -ne 0) { throw 'Cannot connect to the local PostgreSQL cluster.' }
     if ($databasePresent -ne '1') {
-        & (Join-Path $pgBin 'createdb.exe') @pgConnection lailcs
-        if ($LASTEXITCODE -ne 0) { throw 'Cannot create the local lailcs database.' }
+        if ($useDemoProfile) { throw "Demo database $databaseName is missing." }
+        & (Join-Path $pgBin 'createdb.exe') @pgConnection $databaseName
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot create the local project database.' }
     }
 } finally {
     $env:PGPASSWORD = $previousPgPassword
@@ -128,19 +154,19 @@ $redis = Start-LocalProcess 'redis' (Join-Path $redisDir 'redis-server.exe') `
     @('--bind', '127.0.0.1', '--port', "$redisPort", '--protected-mode', 'yes') $redisStore $redisPort
 Wait-LocalService 'redis' $redis { (& $redisCli -h 127.0.0.1 -p $redisPort PING 2>$null) -eq 'PONG' }
 
-$env:DB_URL = "jdbc:postgresql://127.0.0.1:$pgPort/lailcs"
+$env:DB_URL = "jdbc:postgresql://127.0.0.1:$pgPort/$databaseName"
 $env:DB_USER = 'lailcs'
 $env:REDIS_HOST = '127.0.0.1'
 $env:REDIS_PORT = "$redisPort"
-$env:REDIS_DB = '0'
-$env:JWT_SECRET = Get-LocalSecret (Join-Path $runtime 'jwt-secret')
+$env:REDIS_DB = "$redisDatabase"
+$env:JWT_SECRET = Get-LocalSecret $jwtPath
 $env:INTERNAL_TOKEN = Get-LocalSecret (Join-Path $runtime 'internal-token')
 $env:INFERENCE_URL = 'http://127.0.0.1:8001'
 $env:BACKEND_INTERNAL_URL = 'http://127.0.0.1:8000'
 $env:MODEL_VARIANT = $ModelVariant
 $env:LAND_COVER_MODEL_PATH = Join-Path $project 'models/hrnet-w32-loveda.onnx'
 $env:BUILDING_MODEL_PATH = Join-Path $project 'models/hd-net-whu.onnx'
-$env:DATA_DIR = (New-Item -ItemType Directory -Path (Join-Path $runtime 'data') -Force).FullName
+$env:DATA_DIR = (New-Item -ItemType Directory -Path $appData -Force).FullName
 $env:UPLOAD_DIR = Join-Path $env:DATA_DIR 'uploads'
 $env:PREVIEW_DIR = Join-Path $env:DATA_DIR 'previews'
 $env:RESULT_DIR = Join-Path $env:DATA_DIR 'results'
@@ -153,11 +179,11 @@ $inference = Start-LocalProcess 'inference' $java `
 Wait-LocalService 'inference' $inference { Test-LocalHealth 'http://127.0.0.1:8001/infer/health' }
 
 $backend = Start-LocalProcess 'backend' $java `
-    ($javaArgs + @('"' + $backendJar + '"', '--server.address=127.0.0.1', '--server.port=8000')) $project 8000
+    ($javaArgs + @('"' + $backendJar + '"', '--server.address=127.0.0.1', '--server.port=8000') + $backendOptions) $project 8000
 Wait-LocalService 'backend' $backend { Test-LocalHealth 'http://127.0.0.1:8000/api/v1/health/db' }
 
 $worker = Start-LocalProcess 'worker' $java `
-    ($javaArgs + @('"' + $backendJar + '"', '--spring.profiles.active=worker')) $project
+    ($javaArgs + @('"' + $backendJar + '"', '--spring.profiles.active=worker') + $backendOptions) $project
 $workerLog = Join-Path $runtime 'worker.log'
 Wait-LocalService 'worker' $worker { Select-String -LiteralPath $workerLog -SimpleMatch 'Started LailcsApplication' -Quiet }
 

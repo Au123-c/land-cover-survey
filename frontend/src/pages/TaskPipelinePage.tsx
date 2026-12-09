@@ -31,7 +31,6 @@ import {
   Map as MapIcon,
   Play,
   RefreshCw,
-  Square,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -39,11 +38,18 @@ import {
   USE_MOCK,
   imagesApi,
   inferenceApi,
+  issuesApi,
   polygonsApi,
+  qualityGateApi,
   statsApi,
   tasksApi,
 } from '../api/endpoints';
 import { SceneFootprintMap } from '../components/map/SceneFootprintMap';
+import {
+  InferenceProgress,
+  type InferenceProgressMode,
+  type InferenceProgressScene,
+} from '../components/InferenceProgress';
 import {
   LAND_COVER_CLASSES,
   LAND_COVER_MAP,
@@ -54,9 +60,16 @@ import {
 } from '../constants/landCover';
 import { useI18n } from '../i18n/translations';
 import { useAuthStore } from '../stores/authStore';
+import { invalidateTaskWorkspace } from '../hooks/useTaskWorkspace';
+import {
+  QualityGateCard,
+  type GateFindingView,
+  type QualitySeverity,
+} from '../components/pipeline/QualityGateCard';
 import { useToastStore } from '../stores/toastStore';
 import { createSampleGeoTiffFile } from '../utils/geotiffParser';
 import { formatImageResolution } from '../utils/geo';
+import { formatBBoxCompact } from '../utils/format';
 import {
   ApiError,
   type BBox,
@@ -68,12 +81,12 @@ import {
 } from '../types/api';
 
 const STATUS_SWATCH_COLOR: Record<TaskStatus, string> = {
-  pending: '#94A3B8',
-  uploading: '#2563EB',
-  inferring: '#D97706',
-  reviewing: '#0F766E',
-  done: '#15803D',
-  failed: '#BE123C',
+  pending: 'var(--gis-ink-muted)',
+  uploading: 'var(--gis-accent)',
+  inferring: 'var(--gis-warning)',
+  reviewing: 'var(--gis-accent)',
+  done: 'var(--gis-success)',
+  failed: 'var(--gis-danger)',
 };
 
 function formatBytes(bytes: number): string {
@@ -83,22 +96,11 @@ function formatBytes(bytes: number): string {
   return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
-function formatBBox(bbox: BBox | null): string {
-  if (!bbox) return '—';
-  return `${bbox[0].toFixed(4)}°E – ${bbox[2].toFixed(4)}°E, ${bbox[1].toFixed(4)}°N – ${bbox[3].toFixed(4)}°N`;
-}
-
-function formatEta(seconds: number | null): string {
-  if (seconds == null || seconds <= 0) return '—';
-  if (seconds < 60) return `${seconds}s`;
-  const mins = Math.floor(seconds / 60);
-  const rem = seconds % 60;
-  return `${mins}m ${rem}s`;
-}
-
 function isTerminalProgress(status: Progress['status'] | undefined): boolean {
   return status === 'succeeded' || status === 'failed' || status === 'cancelled';
 }
+
+
 
 function revokeImagePreview(url: string | undefined): void {
   if (!USE_MOCK && url?.startsWith('blob:')) URL.revokeObjectURL(url);
@@ -189,7 +191,7 @@ export function TaskPipelinePage() {
   const [pollingFallback, setPollingFallback] = useState(USE_MOCK);
 
   // Prediction preview controls
-  const [activeSceneIndex, setActiveSceneIndex] = useState(0);
+
   const [maskOpacity, setMaskOpacity] = useState(0.52);
   const [holdingRaw, setHoldingRaw] = useState(false);
   const [highlightLowConf, setHighlightLowConf] = useState(true);
@@ -198,6 +200,9 @@ export function TaskPipelinePage() {
   const [focusedImageId, setFocusedImageId] = useState<string | null>(null);
   const [showLocatorOverlay, setShowLocatorOverlay] = useState(true);
   const [locatorOpacity, setLocatorOpacity] = useState(0.75);
+
+  // 辐射归一化：参考期单独保存，成功后仍能回看是哪一期做的基准
+  const [harmonizeReferenceId, setHarmonizeReferenceId] = useState('');
 
   const taskQuery = useQuery({
     queryKey: ['task', taskId],
@@ -211,8 +216,17 @@ export function TaskPipelinePage() {
     enabled: Boolean(taskId && user),
   });
 
+  // 参考期候选：只取最近的若干任务，够用且避免一次拉全库
+  const referenceTasksQuery = useQuery({
+    queryKey: ['tasks', 'harmonize-references', taskId, user?.id],
+    queryFn: () => tasksApi.list({ page_size: 50, sort: 'created_at_desc' }),
+    enabled: Boolean(taskId && user),
+  });
+
   const task = taskQuery.data;
   const images = useMemo(() => imagesQuery.data?.items ?? [], [imagesQuery.data]);
+  const activeScene: ImageItem | null = images.find((item) => item.id === focusedImageId) ?? images[0] ?? null;
+  const scopedImageId = USE_MOCK ? undefined : activeScene?.id;
   const isInferring = task?.status === 'inferring';
   const hasPredictions = Boolean(task && canViewTaskPolygons(task));
   const modelQuery = useQuery({
@@ -251,15 +265,15 @@ export function TaskPipelinePage() {
   });
 
   const polygonsQuery = useQuery({
-    queryKey: ['polygons', taskId],
-    queryFn: () => polygonsApi.list(taskId!),
-    enabled: Boolean(taskId && user && hasPredictions),
+    queryKey: ['polygons', taskId, scopedImageId, task?.current_version],
+    queryFn: () => polygonsApi.list(taskId!, { image_id: scopedImageId }),
+    enabled: Boolean(taskId && user && hasPredictions && (USE_MOCK || scopedImageId)),
   });
 
   const statsQuery = useQuery({
-    queryKey: ['stats', taskId],
-    queryFn: () => statsApi.get(taskId!),
-    enabled: Boolean(taskId && user && hasPredictions),
+    queryKey: ['stats', taskId, scopedImageId, task?.current_version],
+    queryFn: () => statsApi.get(taskId!, { image_id: scopedImageId }),
+    enabled: Boolean(taskId && user && hasPredictions && (USE_MOCK || scopedImageId)),
   });
 
   // Connect real WebSocket progress when USE_MOCK=false and task is inferring
@@ -302,6 +316,34 @@ export function TaskPipelinePage() {
 
   const activeProgress = wsProgress?.task_id === taskId ? wsProgress : (progressQuery.data ?? null);
 
+  // 长任务进度组件：终态（succeeded / failed）优先，进行中以任务状态兜底
+  const inferenceMode = useMemo<InferenceProgressMode | null>(() => {
+    const st = activeProgress?.status ?? null;
+    const taskStatus = task?.status;
+    if (st === 'succeeded') return 'succeeded';
+    if (st === 'failed' || taskStatus === 'failed') return 'failed';
+    if (taskStatus === 'inferring') return 'running';
+    // 任务已进入待审核/已完成时，不再相信轮询缓存里的旧 running 快照
+    if ((st === 'running' || st === 'queued') && taskStatus !== 'reviewing' && taskStatus !== 'done') {
+      return 'running';
+    }
+    return null;
+  }, [activeProgress?.status, task?.status]);
+
+  // 各景进度直接由后端 Progress.images 映射，进度组件本身不依赖影像清单
+  const inferenceScenes = useMemo<InferenceProgressScene[]>(() => {
+    const rows = activeProgress?.images ?? [];
+    return rows.map((item, index) => ({
+      id: item.inference_id,
+      label:
+        images.find((img) => img.id === item.image_id)?.filename ??
+        `${isEn ? 'Scene' : '影像'} #${index + 1}`,
+      status: item.status,
+      done: item.patches_done,
+      total: item.patches_total,
+    }));
+  }, [activeProgress?.images, images, isEn]);
+
   // Detect inference completion / failure and sync queries automatically
   useEffect(() => {
     const st = activeProgress?.status ?? null;
@@ -309,11 +351,9 @@ export function TaskPipelinePage() {
     prevProgressStatusRef.current = st;
 
     if (st === 'succeeded' && taskId) {
-      queryClient.invalidateQueries({ queryKey: ['task', taskId] });
-      queryClient.invalidateQueries({ queryKey: ['tasks'] });
-      queryClient.invalidateQueries({ queryKey: ['polygons', taskId] });
-      queryClient.invalidateQueries({ queryKey: ['stats', taskId] });
-      queryClient.invalidateQueries({ queryKey: ['versions', taskId] });
+      // 把终态写回进度缓存：WS 断开后 wsProgress 会清空，避免页面回落到旧 running 快照
+      if (activeProgress) queryClient.setQueryData(['progress', taskId], activeProgress);
+      invalidateTaskWorkspace(queryClient, taskId);
       pushToast(
         'success',
         isEn ? 'AI segmentation completed' : '模型预测已完成',
@@ -322,8 +362,8 @@ export function TaskPipelinePage() {
           : '已生成 7 类预测矢量图斑，可在下方预览或直接进入地图编辑修正。',
       );
     } else if (st === 'failed' && taskId) {
-      queryClient.invalidateQueries({ queryKey: ['task', taskId] });
-      queryClient.invalidateQueries({ queryKey: ['tasks'] });
+      if (activeProgress) queryClient.setQueryData(['progress', taskId], activeProgress);
+      invalidateTaskWorkspace(queryClient, taskId);
       pushToast(
         'error',
         isEn ? 'Inference failed' : '模型预测异常终止',
@@ -381,13 +421,6 @@ export function TaskPipelinePage() {
     }
   }, [images, taskId]);
 
-  // Keep activeSceneIndex in bounds
-  useEffect(() => {
-    if (activeSceneIndex >= images.length && images.length > 0) {
-      setActiveSceneIndex(0);
-    }
-  }, [activeSceneIndex, images.length]);
-
   const canModifyPipeline = useMemo(() => {
     if (!task || !user) return false;
     if (user.role === 'reviewer') return false;
@@ -401,18 +434,38 @@ export function TaskPipelinePage() {
     return isTaskParticipant(task, user) || user.role === 'admin';
   }, [task, user]);
 
+  const referenceTasks = useMemo(
+    () => (referenceTasksQuery.data?.items ?? []).filter((t) => t.id !== taskId),
+    [referenceTasksQuery.data, taskId],
+  );
+
+  // 把「为什么不能点」集中表述，按钮禁用与提示文案保持同一个原因
+  const harmonizeLockedReason = useMemo(() => {
+    if (!task) return null;
+    if (task.status === 'reviewing' || task.status === 'done') {
+      return isEn
+        ? 'Task is under review or archived; the basemap is frozen (server returns 409).'
+        : '任务已进入审核或已归档，底图已冻结（后端会返回 409）；如需重新归一化请先驳回。';
+    }
+    if (!canModifyPipeline) {
+      return isEn
+        ? 'Only the task owner (surveyor) or an admin can run normalization.'
+        : '仅任务创建调查员或管理员可以执行辐射归一化。';
+    }
+    return null;
+  }, [task, canModifyPipeline, isEn]);
+
   const [confirmManual, setConfirmManual] = useState(false);
   const manual = useMutation({
     mutationFn: (id: string) => surveyTools.startManual(id),
     onSuccess: (updated) => {
       queryClient.setQueryData(['task',updated.id], updated);
-      void queryClient.invalidateQueries({queryKey:['tasks']});
-      void queryClient.invalidateQueries({queryKey:['task',updated.id]});
-      navigate('/tasks/' + updated.id + '/edit?tool=draw');
+      invalidateTaskWorkspace(queryClient, updated.id);
+      navigate('/tasks/' + updated.id + '/edit?tool=draw' + (scopedImageId ? '&imageId=' + scopedImageId : ''));
     },
     onError: (error) => {
       pushToast('error', isEn ? 'Could not start manual mapping' : '未能开始人工绘图', error.message);
-      void queryClient.invalidateQueries({queryKey:['task',taskId]});
+      invalidateTaskWorkspace(queryClient, taskId);
     },
   });
 
@@ -426,9 +479,7 @@ export function TaskPipelinePage() {
     },
     onSuccess: (res) => {
       setUploadPercent(null);
-      queryClient.invalidateQueries({ queryKey: ['images', taskId] });
-      queryClient.invalidateQueries({ queryKey: ['task', taskId] });
-      queryClient.invalidateQueries({ queryKey: ['tasks'] });
+      invalidateTaskWorkspace(queryClient, taskId);
 
       if (res.uploaded.length > 0) {
         const realGeoCount = res.uploaded.filter(
@@ -487,9 +538,7 @@ export function TaskPipelinePage() {
     mutationFn: (imageId: string) => imagesApi.remove(imageId),
     onSuccess: (_data, deletedId) => {
       setSelectedImageIds((prev) => prev.filter((id) => id !== deletedId));
-      queryClient.invalidateQueries({ queryKey: ['images', taskId] });
-      queryClient.invalidateQueries({ queryKey: ['task', taskId] });
-      queryClient.invalidateQueries({ queryKey: ['tasks'] });
+      invalidateTaskWorkspace(queryClient, taskId);
       pushToast('info', isEn ? 'Image removed' : '已移除该景影像');
     },
     onError: (err) => {
@@ -497,6 +546,48 @@ export function TaskPipelinePage() {
       pushToast('error', isEn ? 'Failed to remove image' : '删除影像失败', msg);
     },
   });
+
+  const harmonizeMutation = useMutation({
+    mutationFn: (referenceTaskId: string) =>
+      imagesApi.harmonize(taskId!, {
+        reference_task_id: referenceTaskId,
+        method: 'histogram_match',
+      }),
+    onSuccess: (res) => {
+      invalidateTaskWorkspace(queryClient, taskId);
+      pushToast(
+        'success',
+        isEn ? 'Radiometric normalization finished' : '辐射归一化完成',
+        isEn
+          ? `Gain ${res.gain.toFixed(2)} · ${res.normalized} scene(s) rewritten`
+          : `增益比 ${res.gain.toFixed(2)} · 已重写 ${res.normalized} 景影像的灰度分布`,
+      );
+    },
+    onError: (err) => {
+      if (err instanceof ApiError && err.status === 409) {
+        // 状态可能刚变为审核中/已完成，刷新任务让按钮的禁用原因同步更新
+        invalidateTaskWorkspace(queryClient, taskId);
+        pushToast(
+          'warning',
+          isEn ? 'Task state changed' : '任务状态已变化，底图被冻结',
+          err.message,
+        );
+        return;
+      }
+      pushToast(
+        'error',
+        isEn ? 'Normalization failed' : '辐射归一化失败',
+        err instanceof ApiError ? err.message : err instanceof Error ? err.message : undefined,
+      );
+    },
+  });
+
+  const harmonizeReferenceName = useMemo(() => {
+    const result = harmonizeMutation.data;
+    if (!result) return '';
+    const hit = referenceTasks.find((t) => t.id === result.reference_task_id);
+    return hit?.name ?? result.reference_task_id;
+  }, [harmonizeMutation.data, referenceTasks]);
 
   const startInferenceMutation = useMutation({
     mutationFn: () => {
@@ -507,9 +598,7 @@ export function TaskPipelinePage() {
       });
     },
     onSuccess: (res) => {
-      queryClient.invalidateQueries({ queryKey: ['task', taskId] });
-      queryClient.invalidateQueries({ queryKey: ['tasks'] });
-      queryClient.invalidateQueries({ queryKey: ['progress', taskId] });
+      invalidateTaskWorkspace(queryClient, taskId);
       pushToast(
         'info',
         isEn ? 'Model inference started' : '已下发模型预测任务',
@@ -525,24 +614,71 @@ export function TaskPipelinePage() {
   });
 
   const cancelInferenceMutation = useMutation({
-    mutationFn: () => inferenceApi.cancel(taskId!),
-    onSuccess: () => {
+    // 取消原因后端接口暂不接收，仅用于确认弹窗与 toast 说明
+    mutationFn: (_reason?: string) => inferenceApi.cancel(taskId!),
+    onSuccess: (_data, reason) => {
       prevProgressStatusRef.current = 'cancelled';
       setWsProgress(null);
-      queryClient.invalidateQueries({ queryKey: ['task', taskId] });
-      queryClient.invalidateQueries({ queryKey: ['tasks'] });
-      queryClient.invalidateQueries({ queryKey: ['progress', taskId] });
+      invalidateTaskWorkspace(queryClient, taskId);
       pushToast(
         'info',
         isEn ? 'Inference cancelled' : '已取消模型推理',
-        isEn
-          ? 'Task reverted to Ready state; partial patches discarded.'
-          : '已丢弃未完成中间切片，任务回退至待分析状态。',
+        reason
+          ? isEn
+            ? `Reason: ${reason}`
+            : `取消原因：${reason}`
+          : isEn
+            ? 'Task reverted to Ready state; partial patches discarded.'
+            : '已丢弃未完成中间切片，任务回退至待分析状态。',
       );
     },
     onError: (err) => {
       const msg = err instanceof ApiError ? err.message : (err as Error)?.message;
       pushToast('error', isEn ? 'Failed to cancel inference' : '取消推理失败', msg);
+    },
+  });
+
+  // 取消失败时把后端 message 透传到进度组件（toast 里也有一份）
+  const cancelInferenceError = cancelInferenceMutation.isError
+    ? cancelInferenceMutation.error instanceof ApiError
+      ? cancelInferenceMutation.error.message
+      : (cancelInferenceMutation.error?.message ?? null)
+    : null;
+
+  // 刷新后用落库的自检问题还原「上次运行」；有本次报告时以本次为准
+  const qualityGateQuery = useQuery({
+    queryKey: ['qualityGate', taskId],
+    queryFn: () => issuesApi.list(taskId!, { source: 'quality_gate' }),
+    enabled: Boolean(taskId && user),
+  });
+
+  const qualityGateMutation = useMutation({
+    mutationFn: () => qualityGateApi.run(taskId!),
+    onSuccess: (report) => {
+      invalidateTaskWorkspace(queryClient, taskId);
+      pushToast(
+        'success',
+        `自检完成：${report.findings.length} 条发现`,
+        report.findings.length === 0
+          ? '四条规则均通过，可作为变化分析的基期。'
+          : '结果已记入审核问题（只提示，不阻断流程）。',
+      );
+    },
+    onError: (err) => {
+      if (err instanceof ApiError) {
+        // 非参与人后端返回 404、无权限返回 403：直接透出后端 message，页面不崩
+        pushToast(
+          'error',
+          err.status === 403 || err.status === 404 ? '无法运行基期自检' : '基期自检未能完成',
+          err.message,
+        );
+        return;
+      }
+      pushToast(
+        'error',
+        '基期自检未能完成',
+        err instanceof Error ? err.message : '请稍后重试。',
+      );
     },
   });
 
@@ -621,10 +757,9 @@ export function TaskPipelinePage() {
   };
 
   // Prediction preview data
-  const activeScene: ImageItem | null = images[activeSceneIndex] ?? null;
   const allFeatures = useMemo(() => polygonsQuery.data?.features ?? [], [polygonsQuery.data]);
   const sceneFeatures = useMemo(() => {
-    if (!activeScene) return allFeatures;
+    if (!activeScene || !USE_MOCK) return allFeatures;
     return allFeatures.filter((f) => bboxIntersects(getFeatureBBox(f), activeScene.bbox));
   }, [activeScene, allFeatures]);
 
@@ -662,7 +797,7 @@ export function TaskPipelinePage() {
   if (taskQuery.isLoading) {
     return (
       <div className="max-w-[1440px] mx-auto px-5 lg:px-8 py-8">
-        <div className="flex items-center gap-2 text-xs text-[#71717A]">
+        <div className="flex items-center gap-2 text-xs text-ink-3">
           <Loader2 className="w-4 h-4 animate-spin" />
           <span>{isEn ? 'Loading task pipeline...' : '正在加载任务影像与推理工作台...'}</span>
         </div>
@@ -673,18 +808,18 @@ export function TaskPipelinePage() {
   if (taskQuery.isError || !task) {
     return (
       <div className="max-w-[1440px] mx-auto px-5 lg:px-8 py-12">
-        <div className="bg-white border border-rose-200 rounded p-6 max-w-lg mx-auto text-center">
-          <AlertCircle className="w-5 h-5 text-rose-600 mx-auto mb-2" />
-          <div className="text-sm font-medium text-[#18181B]">
+        <div className="bg-surface border border-danger/30 rounded p-6 max-w-lg mx-auto text-center">
+          <AlertCircle className="w-5 h-5 text-danger mx-auto mb-2" />
+          <div className="text-sm font-medium text-ink">
             {isEn ? 'Task not found or access denied' : '任务不存在或无权访问'}
           </div>
-          <p className="text-xs text-[#71717A] mt-1">
+          <p className="text-xs text-ink-3 mt-1">
             {(taskQuery.error as Error)?.message ?? ''}
           </p>
           <button
             type="button"
             onClick={() => navigate('/tasks')}
-            className="mt-4 h-8 px-3.5 text-xs font-medium text-white bg-[#1B4965] rounded hover:bg-[#153A50] cursor-pointer"
+            className="mt-4 h-8 px-3.5 text-xs font-medium text-on-accent bg-accent rounded hover:bg-accent-hover cursor-pointer"
           >
             {isEn ? 'Back to Tasks' : '返回调查任务列表'}
           </button>
@@ -695,15 +830,49 @@ export function TaskPipelinePage() {
 
   const canEditMap = canEditTaskPolygons(task, user);
 
+  // 基期自检：本次运行的报告优先；刷新后用落库的自检问题还原「上次运行」
+  const gateReport = qualityGateMutation.data ?? null;
+  const gateStoredIssues = qualityGateQuery.data ?? [];
+  const gateOpenIssues = gateStoredIssues.filter((issue) => issue.status === 'open');
+  const gateFindings: GateFindingView[] = gateReport
+    ? gateReport.findings.map((finding, index) => ({
+        key: finding.issue_id ?? `${finding.rule_code}-${index}`,
+        ruleCode: finding.rule_code,
+        severity: finding.severity,
+        description: finding.description,
+      }))
+    : gateOpenIssues.map((issue) => ({
+        key: issue.id,
+        ruleCode: issue.rule_code ?? 'quality_gate',
+        severity: issue.severity ?? 'warning',
+        description: issue.comment,
+      }));
+  const gateCounts: Record<QualitySeverity, number> = { severe: 0, warning: 0, info: 0 };
+  if (gateReport) {
+    gateCounts.severe = gateReport.summary.severe;
+    gateCounts.warning = gateReport.summary.warning;
+    gateCounts.info = gateReport.summary.info;
+  } else {
+    for (const finding of gateFindings) gateCounts[finding.severity] += 1;
+  }
+  // raised_at 最新的一条即「上次运行」时间（刷新后没有 ran_at 可用）
+  const gateLastRunAt = gateStoredIssues.reduce<string | null>((latest, issue) => {
+    if (!latest) return issue.raised_at;
+    return new Date(issue.raised_at).getTime() > new Date(latest).getTime()
+      ? issue.raised_at
+      : latest;
+  }, null);
+  const gateShowResult = Boolean(gateReport) || gateStoredIssues.length > 0;
+
   return (
     <div className="max-w-[1440px] mx-auto px-5 lg:px-8 py-5 space-y-5">
       {/* Top Breadcrumb & Title Header */}
-      <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-[#E4E7EC]">
+      <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-line">
         <div className="min-w-0">
-          <div className="flex items-center gap-2 text-xs text-[#71717A]">
+          <div className="flex items-center gap-2 text-xs text-ink-3">
             <Link
               to="/tasks"
-              className="inline-flex items-center gap-1 hover:text-[#18181B] transition-colors"
+              className="inline-flex items-center gap-1 hover:text-ink transition-colors"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
               <span>{isEn ? 'Survey Tasks' : '调查任务'}</span>
@@ -713,10 +882,10 @@ export function TaskPipelinePage() {
           </div>
 
           <div className="mt-1.5 flex flex-wrap items-center gap-3">
-            <h1 className="text-[18px] font-semibold tracking-tight text-[#18181B] leading-snug">
+            <h1 className="text-[18px] font-semibold tracking-tight text-ink leading-snug">
               {task.name}
             </h1>
-            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[#18181B]">
+            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-ink">
               <span
                 className="w-2 h-2 rounded-[1px]"
                 style={{ backgroundColor: STATUS_SWATCH_COLOR[task.status] }}
@@ -724,18 +893,18 @@ export function TaskPipelinePage() {
               {statusLabel(task.status)}
             </span>
             {task.current_version > 0 && (
-              <span className="text-xs font-mono-tabular text-[#71717A]">
+              <span className="text-xs font-mono-tabular text-ink-3">
                 v{task.current_version}
               </span>
             )}
           </div>
 
-          <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-[#71717A] font-mono-tabular">
+          <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ink-3 font-mono-tabular">
             <span>
               {images.length} {isEn ? 'scenes' : '景影像'}
             </span>
             <span>·</span>
-            <span>WGS84: {formatBBox(task.bbox)}</span>
+            <span>WGS84: {formatBBoxCompact(task.bbox)}</span>
             {task.deadline && (
               <>
                 <span>·</span>
@@ -753,7 +922,7 @@ export function TaskPipelinePage() {
               <button
                 type="button"
                 onClick={() => navigate(`/tasks/${task.id}/stats`)}
-                className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium text-[#3F3F46] bg-white border border-[#D0D5DD] rounded hover:bg-[#F7F8FA] transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium text-ink-2 bg-surface border border-line-strong rounded hover:bg-raised transition-colors cursor-pointer"
               >
                 <BarChart3 className="w-3.5 h-3.5" />
                 <span>{isEn ? 'Area Stats' : '面积统计'}</span>
@@ -762,10 +931,10 @@ export function TaskPipelinePage() {
                 type="button"
                 onClick={() =>
                   navigate(
-                    user?.role === 'reviewer' ? `/reviews/${task.id}` : `/tasks/${task.id}/edit`,
+                    user?.role === 'reviewer' ? `/reviews/${task.id}` : `/tasks/${task.id}/edit${scopedImageId ? '?imageId=' + scopedImageId : ''}`,
                   )
                 }
-                className="inline-flex items-center gap-1.5 h-8 px-3.5 text-xs font-medium text-white bg-[#1B4965] hover:bg-[#153A50] rounded transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1.5 h-8 px-3.5 text-xs font-medium text-on-accent bg-accent hover:bg-accent-hover rounded transition-colors cursor-pointer"
               >
                 <MapIcon className="w-3.5 h-3.5" />
                 <span>
@@ -786,9 +955,9 @@ export function TaskPipelinePage() {
 
       <SurveyToolsNav task={task} />
       {!USE_MOCK && user?.role === 'surveyor' && isTaskParticipant(task,user) && canStartInference(task) && images.length > 0 &&
-        <section className="flex flex-wrap items-center justify-between gap-3 rounded border border-slate-200 bg-white px-4 py-3">
+        <section className="flex flex-wrap items-center justify-between gap-3 rounded border border-line bg-surface px-4 py-3">
           <div><h2 className="text-sm font-semibold">{isEn ? 'Manual mapping from imagery' : '从影像开始人工绘图'}</h2>
-            <p className="mt-1 text-xs text-slate-600">{isEn ? 'Finish uploading scenes first. Starting manual mapping locks this image set and opens an empty editable version.' : '请先传齐影像。开始后将锁定本批影像，并在地图编辑器中建立空白版本，供你逐块描绘。'}</p></div>
+            <p className="mt-1 text-xs text-ink-2">{isEn ? 'Finish uploading scenes first. Starting manual mapping locks this image set and opens an empty editable version.' : '请先传齐影像。开始后将锁定本批影像，并在地图编辑器中建立空白版本，供你逐块描绘。'}</p></div>
           <div className="flex gap-2">{confirmManual && <button className={toolButton} disabled={manual.isPending} onClick={() => setConfirmManual(false)}>{isEn ? 'Cancel' : '取消'}</button>}
             <button className={mainButton} disabled={manual.isPending || startInferenceMutation.isPending || uploadMutation.isPending || deleteImageMutation.isPending}
               onClick={() => confirmManual ? manual.mutate(task.id) : setConfirmManual(true)}>
@@ -796,7 +965,7 @@ export function TaskPipelinePage() {
         </section>}
 
       {/* 3-Step Pipeline Status Rail */}
-      <div className="grid grid-cols-1 md:grid-cols-3 border border-[#E4E7EC] rounded bg-white divide-y md:divide-y-0 md:divide-x divide-[#E4E7EC]">
+      <div className="grid grid-cols-1 md:grid-cols-3 border border-line rounded bg-surface divide-y md:divide-y-0 md:divide-x divide-line">
         {[
           {
             num: '01',
@@ -827,19 +996,19 @@ export function TaskPipelinePage() {
             <span
               className={`mt-0.5 w-6 h-6 rounded text-[11px] font-mono-tabular font-semibold inline-flex items-center justify-center shrink-0 ${
                 step.state === 'done'
-                  ? 'bg-emerald-600/12 text-emerald-700'
+                  ? 'bg-success-soft text-success'
                   : step.state === 'active'
-                    ? 'bg-[#1B4965] text-white'
-                    : 'bg-[#F4F4F5] text-[#71717A]'
+                    ? 'bg-accent text-on-accent'
+                    : 'bg-inset text-ink-3'
               }`}
             >
               {step.state === 'done' ? <Check className="w-3.5 h-3.5" /> : step.num}
             </span>
             <div className="min-w-0">
-              <div className="text-[13px] font-semibold text-[#18181B] leading-snug">
+              <div className="text-[13px] font-semibold text-ink leading-snug">
                 {step.title}
               </div>
-              <div className="text-[11.5px] text-[#71717A] mt-0.5 leading-snug">{step.desc}</div>
+              <div className="text-[11.5px] text-ink-3 mt-0.5 leading-snug">{step.desc}</div>
             </div>
           </div>
         ))}
@@ -847,16 +1016,16 @@ export function TaskPipelinePage() {
 
       {/* STAGE 3 (Promoted to top when predictions already exist so surveyor immediately sees the predicted map + handoff!) */}
       {hasPredictions && (
-        <section className="bg-white border border-[#E4E7EC] rounded overflow-hidden">
-          <div className="px-4 py-3 border-b border-[#E4E7EC] bg-[#FAFAFB] flex flex-wrap items-center justify-between gap-3">
+        <section className="bg-surface border border-line rounded overflow-hidden">
+          <div className="px-4 py-3 border-b border-line bg-subtle flex flex-wrap items-center justify-between gap-3">
             <div className="flex items-center gap-2">
-              <Layers className="w-4 h-4 text-[#1B4965]" />
-              <h2 className="text-[14px] font-semibold text-[#18181B]">
+              <Layers className="w-4 h-4 text-accent-ink" />
+              <h2 className="text-[14px] font-semibold text-ink">
                 {isEn
                   ? 'Survey polygons and map editing'
                   : '调查图斑预览与地图编辑'}
               </h2>
-              <span className="text-xs font-mono-tabular text-[#71717A]">
+              <span className="text-xs font-mono-tabular text-ink-3">
                 · {allFeatures.length} {isEn ? 'polygons' : '个图斑'}
                 {lowConfidenceCount > 0 &&
                   ` · ${lowConfidenceCount} ${isEn ? 'low-conf (<50%)' : '处低置信度 (<50%)'}`}
@@ -864,7 +1033,7 @@ export function TaskPipelinePage() {
             </div>
 
             <div className="flex flex-wrap items-center gap-3 text-xs">
-              <label className="inline-flex items-center gap-1.5 text-[#52525B] select-none">
+              <label className="inline-flex items-center gap-1.5 text-ink-2 select-none">
                 <span>{isEn ? 'Overlay opacity' : '图斑透明度'}</span>
                 <input
                   type="range"
@@ -872,19 +1041,19 @@ export function TaskPipelinePage() {
                   max={100}
                   value={Math.round(maskOpacity * 100)}
                   onChange={(e) => setMaskOpacity(Number(e.target.value) / 100)}
-                  className="w-20 accent-[#1B4965] cursor-pointer"
+                  className="w-20 accent-accent cursor-pointer"
                 />
                 <span className="font-mono-tabular w-8 text-right">
                   {Math.round(maskOpacity * 100)}%
                 </span>
               </label>
 
-              <label className="inline-flex items-center gap-1.5 text-[#52525B] cursor-pointer select-none">
+              <label className="inline-flex items-center gap-1.5 text-ink-2 cursor-pointer select-none">
                 <input
                   type="checkbox"
                   checked={highlightLowConf}
                   onChange={(e) => setHighlightLowConf(e.target.checked)}
-                  className="accent-rose-600"
+                  className="accent-danger"
                 />
                 <span>{isEn ? 'Flag <50% conf' : '标红低置信度'}</span>
               </label>
@@ -896,7 +1065,7 @@ export function TaskPipelinePage() {
                 onMouseLeave={() => setHoldingRaw(false)}
                 onTouchStart={() => setHoldingRaw(true)}
                 onTouchEnd={() => setHoldingRaw(false)}
-                className="inline-flex items-center gap-1.5 h-7 px-2.5 text-xs bg-white border border-[#D0D5DD] rounded text-[#3F3F46] hover:bg-[#F4F4F5] select-none cursor-pointer"
+                className="inline-flex items-center gap-1.5 h-7 px-2.5 text-xs bg-surface border border-line-strong rounded text-ink-2 hover:bg-raised select-none cursor-pointer"
               >
                 <Eye className="w-3.5 h-3.5" />
                 <span>{isEn ? 'Hold for Raw Image' : '按住对比原图'}</span>
@@ -904,7 +1073,10 @@ export function TaskPipelinePage() {
             </div>
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-[#E4E7EC]">
+          {(polygonsQuery.isError || statsQuery.isError) && <p role="alert" className="px-4 py-2 text-sm text-danger">
+            {(polygonsQuery.error ?? statsQuery.error)?.message}
+          </p>}
+          <div className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-line">
             {/* Left: Aerial Image + Vector Prediction Mask Overlay */}
             <div className="lg:col-span-8 p-4 space-y-3">
               {images.length > 1 && (
@@ -913,11 +1085,11 @@ export function TaskPipelinePage() {
                     <button
                       key={img.id}
                       type="button"
-                      onClick={() => setActiveSceneIndex(idx)}
+                      onClick={() => setFocusedImageId(img.id)}
                       className={`h-7 px-2.5 text-xs rounded border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                        idx === activeSceneIndex
-                          ? 'bg-[#1B4965] text-white border-[#1B4965]'
-                          : 'bg-white text-[#52525B] border-[#D0D5DD] hover:border-[#1B4965]'
+                        img.id === activeScene?.id
+                          ? 'bg-accent text-on-accent border-accent'
+                          : 'bg-surface text-ink-2 border-line-strong hover:border-accent'
                       }`}
                     >
                       #{idx + 1} {img.filename}
@@ -926,16 +1098,17 @@ export function TaskPipelinePage() {
                 </div>
               )}
 
-              <div className="relative aspect-[4/3] w-full bg-[#0F172A] border border-[#E4E7EC] rounded overflow-hidden select-none">
+              <div className="relative w-full bg-inset border border-line rounded overflow-hidden select-none"
+                style={{ aspectRatio: activeScene ? activeScene.width + ' / ' + activeScene.height : '4 / 3' }}>
                 {activeScene && previewUrls[activeScene.id] ? (
                   <img
                     src={previewUrls[activeScene.id]}
                     alt={activeScene.filename}
-                    className="w-full h-full object-cover"
+                    className="absolute inset-0 w-full h-full"
                     draggable={false}
                   />
                 ) : (
-                  <div className="w-full h-full flex items-center justify-center text-xs text-slate-400">
+                  <div className="w-full h-full flex items-center justify-center text-xs text-ink-3">
                     {isEn ? 'Loading aerial imagery preview...' : '正在加载航拍正射影像...'}
                   </div>
                 )}
@@ -960,7 +1133,7 @@ export function TaskPipelinePage() {
                           d={d}
                           fill={cls.color}
                           fillOpacity={maskOpacity}
-                          stroke={isLowConf ? '#E11D48' : cls.borderColor}
+                          stroke={isLowConf ? 'var(--gis-danger)' : cls.borderColor}
                           strokeWidth={isLowConf ? 3 : 1.4}
                           strokeDasharray={isLowConf ? '8 5' : undefined}
                         />
@@ -969,7 +1142,7 @@ export function TaskPipelinePage() {
                   </svg>
                 )}
 
-                <div className="absolute left-2.5 bottom-2.5 px-2 py-1 rounded bg-zinc-950/70 text-[11px] font-mono-tabular text-zinc-100">
+                <div className="absolute left-2.5 bottom-2.5 px-2 py-1 rounded bg-overlay text-[11px] font-mono-tabular text-on-accent">
                   {holdingRaw
                     ? isEn
                       ? 'RAW AERIAL IMAGE'
@@ -985,10 +1158,10 @@ export function TaskPipelinePage() {
             <div className="lg:col-span-4 p-4 flex flex-col justify-between gap-4">
               <div className="space-y-4">
                 <div>
-                  <div className="text-xs font-semibold text-[#18181B]">
+                  <div className="text-xs font-semibold text-ink">
                     {isEn ? 'Land cover classes' : '7 类地表覆盖概览'}
                   </div>
-                  <p className="text-[11.5px] text-[#71717A] mt-0.5">
+                  <p className="text-[11.5px] text-ink-3 mt-0.5">
                     {USE_MOCK
                       ? isEn
                         ? 'Mock preview areas. The backend measures live results on the WGS84 ellipsoid.'
@@ -1002,7 +1175,7 @@ export function TaskPipelinePage() {
                 {/* Stacked distribution bar */}
                 {statsQuery.data && statsQuery.data.items.length > 0 && (
                   <>
-                    <div className="h-2.5 w-full rounded-sm overflow-hidden flex bg-[#F4F4F5]">
+                    <div className="h-2.5 w-full rounded-sm overflow-hidden flex bg-inset">
                       {statsQuery.data.items
                         .filter((it) => it.ratio > 0)
                         .map((it) => (
@@ -1017,7 +1190,7 @@ export function TaskPipelinePage() {
                         ))}
                     </div>
 
-                    <div className="divide-y divide-[#F1F3F5] text-xs">
+                    <div className="divide-y divide-line text-xs">
                       {LAND_COVER_CLASSES.map((cls) => {
                         const stat = statsQuery.data?.items.find((i) => i.class_id === cls.class_id);
                         return (
@@ -1027,14 +1200,14 @@ export function TaskPipelinePage() {
                           >
                             <div className="inline-flex items-center gap-2 min-w-0">
                               <span
-                                className="w-2.5 h-2.5 rounded-[2px] shrink-0 border border-black/15"
+                                className="w-2.5 h-2.5 rounded-[2px] shrink-0 border border-line-strong"
                                 style={{ backgroundColor: cls.color }}
                               />
-                              <span className="text-[#18181B] truncate">
+                              <span className="text-ink truncate">
                                 {classLabel(cls.class_id)}
                               </span>
                             </div>
-                            <div className="flex items-center gap-3 font-mono-tabular text-[#52525B] shrink-0">
+                            <div className="flex items-center gap-3 font-mono-tabular text-ink-2 shrink-0">
                               <span>{stat?.polygon_count ?? 0}</span>
                               <span className="w-12 text-right">
                                 {((stat?.ratio ?? 0) * 100).toFixed(1)}%
@@ -1048,7 +1221,7 @@ export function TaskPipelinePage() {
                 )}
 
                 {lowConfidenceCount > 0 && (
-                  <div className="p-2.5 rounded bg-rose-50/70 border border-rose-200/80 text-xs text-rose-800 leading-relaxed">
+                  <div className="p-2.5 rounded bg-danger-soft border border-danger/30 text-xs text-danger leading-relaxed">
                     {isEn
                       ? `${lowConfidenceCount} predicted parcel(s) have confidence < 50% (outlined in dashed red). Inspect and correct them in the Map Editor before submitting for review.`
                       : `检测到 ${lowConfidenceCount} 处低置信度图斑（红色虚线框标注），建议进入地图编辑器逐一复核类别或修正顶点边界后再提交审核。`}
@@ -1056,15 +1229,15 @@ export function TaskPipelinePage() {
                 )}
               </div>
 
-              <div className="pt-3 border-t border-[#E4E7EC] space-y-2">
+              <div className="pt-3 border-t border-line space-y-2">
                 <button
                   type="button"
                   onClick={() =>
                     navigate(
-                      user?.role === 'reviewer' ? `/reviews/${task.id}` : `/tasks/${task.id}/edit`,
+                      user?.role === 'reviewer' ? `/reviews/${task.id}` : `/tasks/${task.id}/edit${scopedImageId ? '?imageId=' + scopedImageId : ''}`,
                     )
                   }
-                  className="w-full h-9 px-4 inline-flex items-center justify-center gap-2 text-xs font-medium text-white bg-[#1B4965] hover:bg-[#153A50] rounded transition-colors cursor-pointer"
+                  className="w-full h-9 px-4 inline-flex items-center justify-center gap-2 text-xs font-medium text-on-accent bg-accent hover:bg-accent-hover rounded transition-colors cursor-pointer"
                 >
                   <MapIcon className="w-3.5 h-3.5" />
                   <span>
@@ -1081,7 +1254,7 @@ export function TaskPipelinePage() {
                 <button
                   type="button"
                   onClick={() => navigate(`/tasks/${task.id}/stats`)}
-                  className="w-full h-8 px-3 inline-flex items-center justify-center gap-1.5 text-xs font-medium text-[#3F3F46] bg-white border border-[#D0D5DD] hover:bg-[#F7F8FA] rounded transition-colors cursor-pointer"
+                  className="w-full h-8 px-3 inline-flex items-center justify-center gap-1.5 text-xs font-medium text-ink-2 bg-surface border border-line-strong hover:bg-raised rounded transition-colors cursor-pointer"
                 >
                   <BarChart3 className="w-3.5 h-3.5" />
                   <span>{isEn ? 'View Area Statistics & Export' : '查看面积统计与成果导出'}</span>
@@ -1092,29 +1265,46 @@ export function TaskPipelinePage() {
         </section>
       )}
 
+      <QualityGateCard
+        showResult={gateShowResult}
+        report={gateReport}
+        lastRunAt={gateLastRunAt}
+        counts={gateCounts}
+        findings={gateFindings}
+        openIssues={gateOpenIssues.length}
+        loading={qualityGateQuery.isLoading}
+        errorMessage={
+          qualityGateQuery.isError
+            ? ((qualityGateQuery.error as Error)?.message ?? '请稍后重试。')
+            : null
+        }
+        running={qualityGateMutation.isPending}
+        onRun={() => qualityGateMutation.mutate()}
+      />
+
       {/* STAGE 1 & STAGE 2 Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
         {/* Left 8 cols: Batch Aerial Imagery Upload + Manifest */}
-        <section className="lg:col-span-8 bg-white border border-[#E4E7EC] rounded overflow-hidden">
-          <div className="px-4 py-3 border-b border-[#E4E7EC] bg-[#FAFAFB] flex flex-wrap items-center justify-between gap-2">
+        <section className="lg:col-span-8 bg-surface border border-line rounded overflow-hidden">
+          <div className="px-4 py-3 border-b border-line bg-subtle flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <ImagePlus className="w-4 h-4 text-[#1B4965]" />
-              <h2 className="text-[14px] font-semibold text-[#18181B]">
+              <ImagePlus className="w-4 h-4 text-accent-ink" />
+              <h2 className="text-[14px] font-semibold text-ink">
                 {isEn ? 'Batch Aerial Imagery' : '批量航拍影像导入与清单'}
               </h2>
-              <span className="text-xs font-mono-tabular text-[#71717A]">
+              <span className="text-xs font-mono-tabular text-ink-3">
                 {images.length} / 50
               </span>
             </div>
 
             {canModifyPipeline && USE_MOCK && (
               <div className="flex flex-wrap items-center gap-3">
-                <label className="inline-flex items-center gap-1.5 text-xs text-[#52525B] cursor-pointer select-none">
+                <label className="inline-flex items-center gap-1.5 text-xs text-ink-2 cursor-pointer select-none">
                   <input
                     type="checkbox"
                     checked={allowStandardImages}
                     onChange={(e) => setAllowStandardImages(e.target.checked)}
-                    className="accent-[#1B4965]"
+                    className="accent-accent"
                   />
                   <span>
                     {isEn
@@ -1127,7 +1317,7 @@ export function TaskPipelinePage() {
                   type="button"
                   disabled={uploadMutation.isPending}
                   onClick={handleLoadDemoBatch}
-                  className="h-7 px-2.5 text-xs font-medium text-[#1B4965] border border-[#1B4965]/35 bg-white hover:bg-[#1B4965]/5 rounded transition-colors disabled:opacity-50 cursor-pointer"
+                  className="h-7 px-2.5 text-xs font-medium text-accent-ink border border-accent/30 bg-surface hover:bg-accent/5 rounded transition-colors disabled:opacity-50 cursor-pointer"
                 >
                   {isEn ? '+ Load 3 Georeferenced GeoTIFFs' : '+ 载入 3 景真实坐标 GeoTIFF'}
                 </button>
@@ -1147,8 +1337,8 @@ export function TaskPipelinePage() {
                 onDrop={handleDrop}
                 className={`border border-dashed rounded p-5 transition-colors ${
                   isDragging
-                    ? 'border-[#1B4965] bg-[#1B4965]/5'
-                    : 'border-[#CBD5E1] bg-[#FAFAFB] hover:border-[#94A3B8]'
+                    ? 'border-accent bg-accent/5'
+                    : 'border-line-strong bg-subtle hover:border-line-strong'
                 }`}
               >
                 <input
@@ -1166,16 +1356,16 @@ export function TaskPipelinePage() {
 
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                   <div className="flex items-start gap-3">
-                    <div className="w-9 h-9 rounded bg-white border border-[#E4E7EC] inline-flex items-center justify-center shrink-0 text-[#1B4965]">
+                    <div className="w-9 h-9 rounded bg-surface border border-line inline-flex items-center justify-center shrink-0 text-accent-ink">
                       <Upload className="w-4 h-4" />
                     </div>
                     <div>
-                      <div className="text-[13px] font-medium text-[#18181B]">
+                      <div className="text-[13px] font-medium text-ink">
                         {isEn
                           ? 'Drag & drop multiple UAV aerial images here, or browse local files'
                           : '拖拽多张无人机航拍影像至此，或点击选择本地文件批量导入'}
                       </div>
-                      <p className="text-xs text-[#71717A] mt-0.5 leading-relaxed">
+                      <p className="text-xs text-ink-3 mt-0.5 leading-relaxed">
                         {USE_MOCK && allowStandardImages
                           ? isEn
                             ? 'Supports real GeoTIFF (.tif/.tiff from OpenEarthMap / OpenAerialMap — auto-parses CRS & WGS84 bbox via proj4) and DJI UAV JPGs (auto-reads EXIF GPS & altitude), ≤200MB each, max 50 scenes.'
@@ -1191,7 +1381,7 @@ export function TaskPipelinePage() {
                     type="button"
                     disabled={uploadMutation.isPending}
                     onClick={() => fileInputRef.current?.click()}
-                    className="h-8 px-3.5 text-xs font-medium text-white bg-[#1B4965] hover:bg-[#153A50] disabled:opacity-50 rounded whitespace-nowrap shrink-0 cursor-pointer"
+                    className="h-8 px-3.5 text-xs font-medium text-on-accent bg-accent hover:bg-accent-hover disabled:opacity-50 rounded whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     {uploadMutation.isPending
                       ? isEn
@@ -1204,18 +1394,18 @@ export function TaskPipelinePage() {
                 </div>
 
                 {uploadPercent !== null && (
-                  <div className="mt-4 pt-3 border-t border-[#E4E7EC]">
-                    <div className="flex items-center justify-between text-xs text-[#52525B] mb-1.5">
+                  <div className="mt-4 pt-3 border-t border-line">
+                    <div className="flex items-center justify-between text-xs text-ink-2 mb-1.5">
                       <span>
                         {isEn ? 'Uploading multipart batch (POST /tasks/{id}/images)...' : '正在批量上传影像并解析空间范围...'}
                       </span>
-                      <span className="font-mono-tabular font-medium text-[#18181B]">
+                      <span className="font-mono-tabular font-medium text-ink">
                         {uploadPercent}%
                       </span>
                     </div>
-                    <div className="h-1.5 w-full bg-[#E4E7EC] rounded-full overflow-hidden">
+                    <div className="h-1.5 w-full bg-line rounded-full overflow-hidden">
                       <div
-                        className="h-full bg-[#1B4965] transition-all duration-150"
+                        className="h-full bg-accent transition-all duration-150"
                         style={{ width: `${uploadPercent}%` }}
                       />
                     </div>
@@ -1223,7 +1413,7 @@ export function TaskPipelinePage() {
                 )}
               </div>
             ) : (
-              <div className="px-3.5 py-2.5 bg-[#FAFAFB] border border-[#E4E7EC] rounded text-xs text-[#52525B]">
+              <div className="px-3.5 py-2.5 bg-subtle border border-line rounded text-xs text-ink-2">
                 {task.status === 'inferring'
                   ? isEn
                     ? 'Imagery list is locked while model inference is running.'
@@ -1240,9 +1430,9 @@ export function TaskPipelinePage() {
 
             {/* Partial-success validation error panel */}
             {failedItems.length > 0 && (
-              <div className="border border-rose-200 bg-rose-50/60 rounded p-3.5 space-y-2">
+              <div className="border border-danger/30 bg-danger-soft rounded p-3.5 space-y-2">
                 <div className="flex items-center justify-between gap-2">
-                  <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-rose-800">
+                  <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-danger">
                     <FileWarning className="w-4 h-4 shrink-0" />
                     <span>
                       {isEn
@@ -1256,7 +1446,7 @@ export function TaskPipelinePage() {
                         type="button"
                         onClick={handleRetryFailed}
                         disabled={uploadMutation.isPending}
-                        className="inline-flex items-center gap-1 h-6 px-2 text-[11px] font-medium text-rose-800 bg-white border border-rose-300 rounded hover:bg-rose-50 cursor-pointer"
+                        className="inline-flex items-center gap-1 h-6 px-2 text-[11px] font-medium text-danger bg-surface border border-danger/30 rounded hover:bg-danger-soft cursor-pointer"
                       >
                         <RefreshCw className="w-3 h-3" />
                         <span>{isEn ? 'Retry Failed' : '重试失败文件'}</span>
@@ -1265,21 +1455,21 @@ export function TaskPipelinePage() {
                     <button
                       type="button"
                       onClick={() => setFailedItems([])}
-                      className="text-[11px] text-rose-700 hover:underline cursor-pointer"
+                      className="text-[11px] text-danger hover:underline cursor-pointer"
                     >
                       {isEn ? 'Dismiss' : '收起'}
                     </button>
                   </div>
                 </div>
-                <ul className="space-y-1 text-xs text-rose-800">
+                <ul className="space-y-1 text-xs text-danger">
                   {failedItems.map((item, idx) => (
                     <li
                       key={`${item.filename}-${idx}`}
-                      className="flex flex-wrap items-baseline justify-between gap-2 border-t border-rose-200/70 pt-1"
+                      className="flex flex-wrap items-baseline justify-between gap-2 border-t border-danger/30 pt-1"
                     >
                       <span className="font-mono-tabular font-medium">{item.filename}</span>
                       <span className="text-[11.5px]">
-                        <span className="font-mono-tabular mr-1.5 text-rose-600">[{item.code}]</span>
+                        <span className="font-mono-tabular mr-1.5 text-danger">[{item.code}]</span>
                         {item.message}
                       </span>
                     </li>
@@ -1292,8 +1482,8 @@ export function TaskPipelinePage() {
             {images.length > 0 && (
               <div className="space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <div className="inline-flex items-center gap-1.5 font-medium text-[#18181B]">
-                    <Globe className="w-3.5 h-3.5 text-[#1B4965]" />
+                  <div className="inline-flex items-center gap-1.5 font-medium text-ink">
+                    <Globe className="w-3.5 h-3.5 text-accent-ink" />
                     <span>
                       {isEn
                         ? 'Satellite Geolocation Verification (WGS84)'
@@ -1303,19 +1493,19 @@ export function TaskPipelinePage() {
                       <button
                         type="button"
                         onClick={() => setFocusedImageId(null)}
-                        className="ml-1 text-[11px] font-normal text-[#1B4965] hover:underline cursor-pointer"
+                        className="ml-1 text-[11px] font-normal text-accent-ink hover:underline cursor-pointer"
                       >
                         {isEn ? 'Fit all scenes' : '查看全部范围'}
                       </button>
                     )}
                   </div>
-                  <div className="flex items-center gap-3 text-[11.5px] text-[#52525B]">
+                  <div className="flex items-center gap-3 text-[11.5px] text-ink-2">
                     <label className="inline-flex items-center gap-1.5 cursor-pointer select-none">
                       <input
                         type="checkbox"
                         checked={showLocatorOverlay}
                         onChange={(e) => setShowLocatorOverlay(e.target.checked)}
-                        className="accent-[#1B4965]"
+                        className="accent-accent"
                       />
                       <span>{isEn ? 'Overlay Raster' : '叠加航拍图'}</span>
                     </label>
@@ -1326,13 +1516,21 @@ export function TaskPipelinePage() {
                         max={100}
                         value={Math.round(locatorOpacity * 100)}
                         onChange={(e) => setLocatorOpacity(Number(e.target.value) / 100)}
-                        className="w-16 accent-[#1B4965] cursor-pointer"
+                        className="w-16 accent-accent cursor-pointer"
                         aria-label="Raster overlay opacity"
                       />
                     )}
                   </div>
                 </div>
 
+                <label className="flex items-center gap-2 text-xs font-semibold">
+                  {isEn ? 'View image' : '查看影像'}
+                  <select className="min-w-0 max-w-[70%] rounded border border-line bg-surface px-2 py-1"
+                    value={focusedImageId ?? ''} onChange={(event) => setFocusedImageId(event.target.value || null)}>
+                    <option value="">{isEn ? 'All footprints' : '全部影像范围'}</option>
+                    {images.map((image) => <option value={image.id} key={image.id}>{image.filename}</option>)}
+                  </select>
+                </label>
                 <SceneFootprintMap
                   images={images}
                   previewUrls={previewUrls}
@@ -1344,24 +1542,131 @@ export function TaskPipelinePage() {
               </div>
             )}
 
+            {/* Radiometric normalization: aligns grayscale to a reference period and rewrites the basemap */}
+            <div className="border border-line rounded p-3.5 bg-subtle/60 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink">
+                  <Layers className="w-3.5 h-3.5 text-accent-ink" />
+                  <span>{isEn ? 'Radiometric Normalization' : '辐射归一化'}</span>
+                </div>
+                <span className="text-[10.5px] px-1.5 py-px rounded border border-warning/30 bg-warning-soft text-warning">
+                  {isEn ? 'Rewrites basemap' : '会重写底图'}
+                </span>
+              </div>
+              <p className="text-[11.5px] text-ink-3 leading-relaxed">
+                {isEn
+                  ? 'Aligns this period’s grayscale distribution to a reference period, removing brightness differences caused by imaging conditions. Only use it when two periods must be compared; it rewrites the basemap.'
+                  : '把本期影像的灰度分布对齐到参考期，消除成像亮度差异；只应在需要双期对比时使用，会重写底图。'}
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="inline-flex items-center gap-1.5 text-[11.5px] text-ink-2">
+                  <span>{isEn ? 'Reference period' : '参考期'}</span>
+                  <select
+                    value={harmonizeReferenceId}
+                    onChange={(e) => setHarmonizeReferenceId(e.target.value)}
+                    disabled={harmonizeMutation.isPending || Boolean(harmonizeLockedReason)}
+                    className="h-7 max-w-[220px] rounded border border-line-strong bg-surface px-1.5 text-[11.5px] cursor-pointer disabled:cursor-not-allowed disabled:bg-inset"
+                    aria-label={isEn ? 'Reference period task' : '参考期任务'}
+                  >
+                    <option value="">
+                      {referenceTasksQuery.isLoading
+                        ? isEn
+                          ? 'Loading tasks…'
+                          : '正在加载任务…'
+                        : isEn
+                          ? 'Select a reference task'
+                          : '请选择参考期任务'}
+                    </option>
+                    {referenceTasks.map((t) => (
+                      <option key={t.id} value={t.id}>
+                        {t.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (harmonizeReferenceId) harmonizeMutation.mutate(harmonizeReferenceId);
+                  }}
+                  disabled={
+                    Boolean(harmonizeLockedReason) ||
+                    harmonizeMutation.isPending ||
+                    !harmonizeReferenceId ||
+                    images.length === 0
+                  }
+                  className="inline-flex items-center gap-1 h-7 px-3 rounded bg-accent text-on-accent text-[11.5px] font-medium hover:bg-accent-hover disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                >
+                  {harmonizeMutation.isPending ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  ) : (
+                    <RefreshCw className="w-3 h-3" />
+                  )}
+                  <span>
+                    {harmonizeMutation.isPending
+                      ? isEn
+                        ? 'Normalizing…'
+                        : '正在归一化…'
+                      : isEn
+                        ? 'Start Normalization'
+                        : '开始归一化'}
+                  </span>
+                </button>
+                {harmonizeMutation.isPending && (
+                  <span className="text-[11.5px] text-ink-2">
+                    {isEn
+                      ? 'Rewriting grayscale, keep this page open…'
+                      : '正在重写本期影像灰度分布，请勿关闭页面…'}
+                  </span>
+                )}
+              </div>
+              {harmonizeLockedReason && (
+                <p className="text-[11px] text-warning">{harmonizeLockedReason}</p>
+              )}
+              {!harmonizeLockedReason && images.length === 0 && (
+                <p className="text-[11px] text-ink-3">
+                  {isEn
+                    ? 'Upload this period’s imagery before normalizing.'
+                    : '本期还没有影像，请先上传后再归一化。'}
+                </p>
+              )}
+              {!harmonizeLockedReason &&
+                images.length > 0 &&
+                referenceTasks.length === 0 &&
+                !referenceTasksQuery.isLoading && (
+                  <p className="text-[11px] text-ink-3">
+                    {isEn
+                      ? 'No other task is available as a reference period.'
+                      : '暂无可作为参考期的其他任务：请先新建一期任务并上传参考影像。'}
+                  </p>
+                )}
+              {harmonizeMutation.data && !harmonizeMutation.isPending && (
+                <p className="text-[11.5px] text-success font-medium">
+                  {isEn
+                    ? `Gain ${harmonizeMutation.data.gain.toFixed(2)} · Reference ${harmonizeReferenceName}`
+                    : `增益比 ${harmonizeMutation.data.gain.toFixed(2)} · 参考期 ${harmonizeReferenceName}`}
+                </p>
+              )}
+            </div>
+
             {/* Uploaded Imagery Manifest Table */}
             {images.length === 0 ? (
-              <div className="py-8 text-center border border-[#F1F3F5] rounded bg-[#FAFAFB]/50">
-                <div className="text-xs font-medium text-[#52525B]">
+              <div className="py-8 text-center border border-line rounded bg-subtle/50">
+                <div className="text-xs font-medium text-ink-2">
                   {isEn ? 'No aerial imagery imported yet' : '尚未导入任何航拍影像'}
                 </div>
-                <p className="text-[11.5px] text-[#71717A] mt-1">
+                <p className="text-[11.5px] text-ink-3 mt-1">
                   {isEn
                     ? 'Import one or more georeferenced GeoTIFFs (OpenEarthMap / OpenAerialMap) or UAV photos above.'
                     : '请先批量导入带地理坐标的 GeoTIFF（OpenEarthMap / OpenAerialMap）或无人机航拍图。'}
                 </p>
               </div>
             ) : (
-              <div className="border border-[#E4E7EC] rounded overflow-hidden">
+              <div className="border border-line rounded overflow-hidden">
                 <div className="overflow-x-auto">
                   <table className="min-w-full border-collapse text-left">
                     <thead>
-                      <tr className="bg-[#FAFAFB] border-b border-[#E4E7EC] text-[11.5px] font-medium text-[#52525B]">
+                      <tr className="bg-subtle border-b border-line text-[11.5px] font-medium text-ink-2">
                         {canModifyPipeline && (
                           <th className="py-2 pl-3 pr-2 w-8">
                             <input
@@ -1371,7 +1676,7 @@ export function TaskPipelinePage() {
                               }
                               onChange={toggleSelectAllImages}
                               aria-label="Select all scenes"
-                              className="accent-[#1B4965] cursor-pointer"
+                              className="accent-accent cursor-pointer"
                             />
                           </th>
                         )}
@@ -1393,7 +1698,7 @@ export function TaskPipelinePage() {
                         </th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-[#F1F3F5] text-xs">
+                    <tbody className="divide-y divide-line text-xs">
                       {images.map((img) => {
                         const checked = selectedImageIds.includes(img.id);
                         const isFocused = focusedImageId === img.id;
@@ -1415,16 +1720,16 @@ export function TaskPipelinePage() {
                                   : '服务端解析';
                         const geoTone =
                           img.geo_source === 'geotiff'
-                            ? 'text-emerald-700'
+                            ? 'text-success'
                             : img.geo_source === 'exif_gps'
-                              ? 'text-sky-700'
-                              : 'text-[#71717A]';
+                              ? 'text-accent-ink'
+                              : 'text-ink-3';
 
                         return (
                           <tr
                             key={img.id}
                             className={`transition-colors ${
-                              isFocused ? 'bg-[#1B4965]/[0.05]' : 'hover:bg-[#FAFAFB]'
+                              isFocused ? 'bg-accent/[0.05]' : 'hover:bg-raised'
                             }`}
                           >
                             {canModifyPipeline && (
@@ -1433,13 +1738,13 @@ export function TaskPipelinePage() {
                                   type="checkbox"
                                   checked={checked}
                                   onChange={() => toggleImageSelect(img.id)}
-                                  className="accent-[#1B4965] cursor-pointer"
+                                  className="accent-accent cursor-pointer"
                                 />
                               </td>
                             )}
                             <td className="py-2.5 px-3">
                               <div className="flex items-center gap-2.5">
-                                <div className="w-12 h-9 rounded border border-[#E4E7EC] bg-[#0F172A] overflow-hidden shrink-0">
+                                <div className="w-12 h-9 rounded border border-line bg-inset overflow-hidden shrink-0">
                                   {previewUrls[img.id] && (
                                     <img
                                       src={previewUrls[img.id]}
@@ -1449,25 +1754,44 @@ export function TaskPipelinePage() {
                                   )}
                                 </div>
                                 <div className="min-w-0">
-                                  <div className="font-medium text-[#18181B] truncate max-w-[230px]">
+                                  <div className="font-medium text-ink truncate max-w-[230px]">
                                     {img.filename}
                                   </div>
-                                  <div className="text-[11px] font-mono-tabular text-[#71717A] mt-0.5">
+                                  <div className="text-[11px] font-mono-tabular text-ink-3 mt-0.5">
                                     {centerLng.toFixed(5)}°E, {centerLat.toFixed(5)}°N
                                   </div>
+                                  {img.harmonized && (
+                                    <div className="mt-0.5 inline-flex items-center gap-1.5">
+                                      <span
+                                        className="px-1 py-px rounded border border-success/30 bg-success-soft text-[10.5px] text-success"
+                                        title={
+                                          img.mean_luma !== undefined && img.mean_luma !== null
+                                            ? `mean_luma ${img.mean_luma.toFixed(2)}`
+                                            : undefined
+                                        }
+                                      >
+                                        {isEn ? 'Normalized' : '已归一化'}
+                                      </span>
+                                      {img.radiometry_method && (
+                                        <span className="text-[10.5px] text-ink-3 font-mono-tabular">
+                                          {img.radiometry_method}
+                                        </span>
+                                      )}
+                                    </div>
+                                  )}
                                 </div>
                               </div>
                             </td>
-                            <td className="py-2.5 px-3 font-mono-tabular text-[#3F3F46] whitespace-nowrap">
+                            <td className="py-2.5 px-3 font-mono-tabular text-ink-2 whitespace-nowrap">
                               <div>
                                 {img.width} × {img.height}
                               </div>
-                              <div className="text-[11px] text-[#71717A]">
+                              <div className="text-[11px] text-ink-3">
                                 {formatImageResolution(img.resolution_m)}
                               </div>
                             </td>
                             <td className="py-2.5 px-3 whitespace-nowrap">
-                              <div className="font-mono-tabular text-[#3F3F46]">{img.crs}</div>
+                              <div className="font-mono-tabular text-ink-2">{img.crs}</div>
                               <div
                                 className={`text-[11px] font-medium mt-0.5 ${geoTone}`}
                                 title={img.geo_note}
@@ -1475,10 +1799,10 @@ export function TaskPipelinePage() {
                                 {geoLabel}
                               </div>
                             </td>
-                            <td className="py-2.5 px-3 text-right font-mono-tabular text-[#18181B] whitespace-nowrap">
+                            <td className="py-2.5 px-3 text-right font-mono-tabular text-ink whitespace-nowrap">
                               {img.patches_count}
                             </td>
-                            <td className="py-2.5 px-3 text-right font-mono-tabular text-[#52525B] whitespace-nowrap">
+                            <td className="py-2.5 px-3 text-right font-mono-tabular text-ink-2 whitespace-nowrap">
                               {formatBytes(img.size_bytes)}
                             </td>
                             <td className="py-2.5 pl-2 pr-3 text-right whitespace-nowrap">
@@ -1490,8 +1814,8 @@ export function TaskPipelinePage() {
                                   }
                                   className={`transition-colors cursor-pointer ${
                                     isFocused
-                                      ? 'text-[#1B4965]'
-                                      : 'text-[#71717A] hover:text-[#1B4965]'
+                                      ? 'text-accent-ink'
+                                      : 'text-ink-3 hover:text-accent-ink'
                                   }`}
                                   title={isEn ? 'Locate on satellite map' : '在卫星图上定位'}
                                 >
@@ -1502,7 +1826,7 @@ export function TaskPipelinePage() {
                                     type="button"
                                     disabled={deleteImageMutation.isPending}
                                     onClick={() => deleteImageMutation.mutate(img.id)}
-                                    className="text-[#71717A] hover:text-rose-700 transition-colors cursor-pointer"
+                                    className="text-ink-3 hover:text-danger transition-colors cursor-pointer"
                                     title={isEn ? 'Remove image' : '移除影像'}
                                   >
                                     <Trash2 className="w-3.5 h-3.5" />
@@ -1522,133 +1846,43 @@ export function TaskPipelinePage() {
         </section>
 
         {/* Right 4 cols: Model Prediction Dispatch & Live Progress Monitor */}
-        <section className="lg:col-span-4 bg-white border border-[#E4E7EC] rounded overflow-hidden">
-          <div className="px-4 py-3 border-b border-[#E4E7EC] bg-[#FAFAFB] flex items-center justify-between gap-2">
+        <section className="lg:col-span-4 bg-surface border border-line rounded overflow-hidden">
+          <div className="px-4 py-3 border-b border-line bg-subtle flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <Cpu className="w-4 h-4 text-[#1B4965]" />
-              <h2 className="text-[14px] font-semibold text-[#18181B]">
+              <Cpu className="w-4 h-4 text-accent-ink" />
+              <h2 className="text-[14px] font-semibold text-ink">
                 {isEn ? 'Model Prediction' : '模型预测与推理监控'}
               </h2>
             </div>
-            <span className="text-[11px] font-mono-tabular text-[#71717A]">
+            <span className="text-[11px] font-mono-tabular text-ink-3">
               {USE_MOCK ? 'Mock Engine' : 'Live API'}
             </span>
           </div>
 
           <div className="p-4 space-y-4">
-            {/* Live Progress View when inferring */}
-            {task.status === 'inferring' ? (
+            {/* 长任务进度：进行中 / 刚完成 / 失败重试 */}
+            {inferenceMode && (
+              <InferenceProgress
+                taskId={task.id}
+                mode={inferenceMode}
+                progress={activeProgress}
+                scenes={inferenceScenes}
+                canCancel={inferenceMode === 'running' && canCancelActiveInference}
+                canceling={cancelInferenceMutation.isPending}
+                cancelError={cancelInferenceError}
+                retrying={startInferenceMutation.isPending}
+                isEn={isEn}
+                onCancel={(reason) => cancelInferenceMutation.mutate(reason)}
+                onRetry={canModifyPipeline ? () => startInferenceMutation.mutate() : undefined}
+              />
+            )}
+
+            {/* Dispatch / Failed / Completed Model Panel（推理进行中时收起下发面板） */}
+            {inferenceMode !== 'running' && (
               <div className="space-y-4">
-                <div className="flex items-center justify-between">
-                  <div className="inline-flex items-center gap-2 text-xs font-semibold text-amber-700">
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    <span>{isEn ? 'Running segmentation...' : '模型切片推理中...'}</span>
-                  </div>
-                  <span className="text-sm font-mono-tabular font-semibold text-[#18181B]">
-                    {activeProgress?.percent ?? 0}%
-                  </span>
-                </div>
-
-                <div className="h-2 w-full bg-[#E4E7EC] rounded-full overflow-hidden">
-                  <div
-                    className="h-full bg-[#1B4965] transition-all duration-300"
-                    style={{ width: `${activeProgress?.percent ?? 0}%` }}
-                  />
-                </div>
-
-                <dl className="grid grid-cols-2 gap-3 text-xs pt-1">
-                  <div>
-                    <dt className="text-[#71717A]">{isEn ? 'Patches' : '已完成切片'}</dt>
-                    <dd className="mt-0.5 font-mono-tabular font-medium text-[#18181B]">
-                      {activeProgress?.patches_done ?? 0} / {activeProgress?.patches_total ?? 0}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt className="text-[#71717A]">{isEn ? 'Est. Remaining' : '预计剩余时间'}</dt>
-                    <dd className="mt-0.5 font-mono-tabular font-medium text-[#18181B]">
-                      {formatEta(activeProgress?.eta_seconds ?? null)}
-                    </dd>
-                  </div>
-                </dl>
-
-                {/* Per-image inference breakdown */}
-                {activeProgress && activeProgress.images.length > 0 && (
-                  <div className="border-t border-[#F1F3F5] pt-3 space-y-2">
-                    <div className="text-[11.5px] font-medium text-[#52525B]">
-                      {isEn ? 'Per-Scene Progress' : '各景影像预测进度'}
-                    </div>
-                    <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
-                      {activeProgress.images.map((item, idx) => {
-                        const imgMeta = images.find((i) => i.id === item.image_id);
-                        return (
-                          <div
-                            key={item.inference_id}
-                            className="flex items-center justify-between gap-2 text-xs py-1"
-                          >
-                            <span className="truncate text-[#3F3F46]">
-                              {imgMeta?.filename ?? `Scene #${idx + 1}`}
-                            </span>
-                            <span className="font-mono-tabular text-[11px] shrink-0 text-[#52525B]">
-                              {item.status === 'succeeded' ? (
-                                <span className="text-emerald-700">✓ {item.patches_total}</span>
-                              ) : item.status === 'running' ? (
-                                <span className="text-amber-700">
-                                  {item.patches_done}/{item.patches_total}
-                                </span>
-                              ) : (
-                                <span className="text-[#A1A1AA]">
-                                  {isEn ? 'queued' : '排队中'}
-                                </span>
-                              )}
-                            </span>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-
-                {canCancelActiveInference && (
-                  <button
-                    type="button"
-                    disabled={cancelInferenceMutation.isPending}
-                    onClick={() => cancelInferenceMutation.mutate()}
-                    className="w-full h-8 px-3 inline-flex items-center justify-center gap-1.5 text-xs font-medium text-rose-700 bg-white border border-rose-300 hover:bg-rose-50 rounded transition-colors cursor-pointer"
-                  >
-                    <Square className="w-3 h-3" />
-                    <span>
-                      {cancelInferenceMutation.isPending
-                        ? isEn
-                          ? 'Cancelling...'
-                          : '正在取消...'
-                        : isEn
-                          ? 'Cancel Inference'
-                          : '取消推理并回退'}
-                    </span>
-                  </button>
-                )}
-              </div>
-            ) : (
-              /* Dispatch / Failed / Completed Model Panel */
-              <div className="space-y-4">
-                {task.status === 'failed' && (
-                  <div className="p-3 rounded bg-rose-50/70 border border-rose-200 text-xs text-rose-800 space-y-1">
-                    <div className="font-semibold inline-flex items-center gap-1.5">
-                      <AlertCircle className="w-3.5 h-3.5" />
-                      <span>{isEn ? 'Previous inference failed' : '上次模型预测异常'}</span>
-                    </div>
-                    <p className="leading-relaxed">
-                      {activeProgress?.error ??
-                        (isEn
-                          ? 'Please verify imagery CRS / integrity and retry prediction.'
-                          : '请检查航拍影像坐标系和文件完整性后重试预测。')}
-                    </p>
-                  </div>
-                )}
-
                 {hasPredictions && (
-                  <div className="p-3 rounded bg-emerald-50/60 border border-emerald-200/80 text-xs text-emerald-800 flex items-start gap-2">
-                    <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-emerald-700" />
+                  <div className="p-3 rounded bg-success-soft border border-success/30 text-xs text-success flex items-start gap-2">
+                    <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5 text-success" />
                     <div className="leading-relaxed">
                       {isEn
                         ? `Survey workspace v${task.current_version} is ready. Open the map to view parcels.`
@@ -1659,41 +1893,41 @@ export function TaskPipelinePage() {
 
                 <div className="space-y-3 text-xs">
                   {canStartInference(task) && <div className="space-y-1.5">
-                    {modelCatalog ? <label htmlFor="prediction-model" className="block font-medium text-[#52525B]">
+                    {modelCatalog ? <label htmlFor="prediction-model" className="block font-medium text-ink-2">
                       {isEn ? 'Model for the next prediction' : '下次预测使用的模型'}
-                    </label> : <p className="font-medium text-[#52525B]">{isEn ? 'Model for the next prediction' : '下次预测使用的模型'}</p>}
-                    {USE_MOCK ? <p className="text-[#52525B]">{isEn ? 'Demo inference' : '演示推理'}</p>
+                    </label> : <p className="font-medium text-ink-2">{isEn ? 'Model for the next prediction' : '下次预测使用的模型'}</p>}
+                    {USE_MOCK ? <p className="text-ink-2">{isEn ? 'Demo inference' : '演示推理'}</p>
                       : nextModel ? <>
                         {modelCatalog ? <select id="prediction-model"
-                          className="min-h-8 w-full rounded border border-[#D0D5DD] bg-white px-2 text-[#18181B] focus:outline-2 focus:outline-[#1B4965] disabled:opacity-60"
+                          className="min-h-8 w-full rounded border border-line-strong bg-surface px-2 text-ink focus:outline-2 focus:outline-accent disabled:opacity-60"
                           value={chosenModel?.id ?? ''} disabled={!chosenModel || !canModifyPipeline || startInferenceMutation.isPending}
                           onChange={(event) => setModelChoice({ taskId: task.id, modelId: event.target.value })}>
                           {!chosenModel && <option value="">{isEn ? 'No model available' : '暂无可用模型'}</option>}
                           {modelCatalog.map((row) => <option key={row.id} value={row.id} disabled={!row.available}>
                             {row.name}{!row.available && (isEn ? ' (unavailable)' : '（暂不可用）')}
                           </option>)}
-                        </select> : <p className="break-words font-semibold text-[#18181B]">{nextModel.model}</p>}
-                        {!modelCatalog && nextModel.model_variant !== 'hrnet' && <p className="text-[#52525B]">
+                        </select> : <p className="break-words font-semibold text-ink">{nextModel.model}</p>}
+                        {!modelCatalog && nextModel.model_variant !== 'hrnet' && <p className="text-ink-2">
                           {nextModel.model_variant === 'pixel' ? (isEn ? 'Pixel-rule classification' : '像素规则分类')
                             : (isEn ? 'Simulated inference' : '模拟推理')}
                         </p>}
-                        {modelUnavailable && <p role="alert" className="text-rose-700">
+                        {modelUnavailable && <p role="alert" className="text-danger">
                           {isEn ? 'No prediction model is ready.' : '模型尚未就绪。'}
                           <button type="button" className="ml-2 underline" onClick={() => void modelQuery.refetch()}>{isEn ? 'Check again' : '重新检查'}</button>
                         </p>}
-                        {modelReference?.startsWith('https://') && <a className="font-medium text-[#1B4965] underline" href={modelReference} target="_blank" rel="noreferrer">
+                        {modelReference?.startsWith('https://') && <a className="font-medium text-accent-ink underline" href={modelReference} target="_blank" rel="noreferrer">
                           {isEn ? 'Research reference' : '研究来源'}
                         </a>}
-                      </> : <p role="status" className="text-[#52525B]">{checkingModel
+                      </> : <p role="status" className="text-ink-2">{checkingModel
                         ? (isEn ? 'Checking inference model…' : '正在读取推理模型…')
                         : (isEn ? 'Model status is unavailable. Prediction uses the server configuration.' : '暂时无法读取模型状态。预测使用服务端配置。')}
                       </p>}
                   </div>}
 
-                  <div className="pt-2.5 border-t border-[#F1F3F5] space-y-1.5 text-[11.5px]">
-                    <div className="flex items-center justify-between text-[#52525B]">
+                  <div className="pt-2.5 border-t border-line space-y-1.5 text-[11.5px]">
+                    <div className="flex items-center justify-between text-ink-2">
                       <span>{isEn ? 'Inference Scope' : '预测影像范围'}</span>
-                      <span className="font-mono-tabular font-medium text-[#18181B]">
+                      <span className="font-mono-tabular font-medium text-ink">
                         {selectedImageIds.length > 0
                           ? isEn
                             ? `${selectedImageIds.length} selected`
@@ -1703,9 +1937,9 @@ export function TaskPipelinePage() {
                             : `全部 ${images.length} 景`}
                       </span>
                     </div>
-                    <div className="flex items-center justify-between text-[#52525B]">
+                    <div className="flex items-center justify-between text-ink-2">
                       <span>{isEn ? 'Estimated Patches' : '预计切片总数'}</span>
-                      <span className="font-mono-tabular font-medium text-[#18181B]">
+                      <span className="font-mono-tabular font-medium text-ink">
                         {selectedPatchesTotal}
                       </span>
                     </div>
@@ -1722,7 +1956,7 @@ export function TaskPipelinePage() {
                       startInferenceMutation.isPending || manual.isPending
                     }
                     onClick={() => startInferenceMutation.mutate()}
-                    className="w-full h-9 px-4 inline-flex items-center justify-center gap-2 text-xs font-medium text-white bg-[#1B4965] hover:bg-[#153A50] disabled:opacity-45 disabled:cursor-not-allowed rounded transition-colors cursor-pointer"
+                    className="w-full h-9 px-4 inline-flex items-center justify-center gap-2 text-xs font-medium text-on-accent bg-accent hover:bg-accent-hover disabled:opacity-45 disabled:cursor-not-allowed rounded transition-colors cursor-pointer"
                   >
                     {startInferenceMutation.isPending ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1747,8 +1981,8 @@ export function TaskPipelinePage() {
       </div>
 
       {/* Collapsible Reserved Backend API Contract & Recommended Georeferenced Datasets */}
-      <details className="bg-white border border-[#E4E7EC] rounded group">
-        <summary className="px-4 py-2.5 text-xs font-medium text-[#52525B] flex items-center justify-between cursor-pointer select-none hover:text-[#18181B]">
+      <details className="bg-surface border border-line rounded group">
+        <summary className="px-4 py-2.5 text-xs font-medium text-ink-2 flex items-center justify-between cursor-pointer select-none hover:text-ink">
           <span>
             {isEn
               ? 'Backend Model API Contract & Recommended Georeferenced Datasets (OpenEarthMap / OpenAerialMap)'
@@ -1756,21 +1990,21 @@ export function TaskPipelinePage() {
           </span>
           <ChevronDown className="w-3.5 h-3.5 transition-transform group-open:rotate-180" />
         </summary>
-        <div className="px-4 pb-4 pt-3 border-t border-[#F1F3F5] text-xs space-y-4 text-[#52525B]">
+        <div className="px-4 pb-4 pt-3 border-t border-line text-xs space-y-4 text-ink-2">
           {/* Recommended Georeferenced Datasets */}
           <div className="space-y-2">
-            <div className="font-semibold text-[#18181B]">
+            <div className="font-semibold text-ink">
               {isEn
                 ? 'Recommended Georeferenced Aerial Datasets (Direct GeoTIFF Map Alignment)'
                 : '推荐选用的两套带地理坐标开源航拍数据集（供后端下载与模型推理）'}
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              <div className="p-3 rounded bg-[#FAFAFB] border border-[#E4E7EC] space-y-1.5">
+              <div className="p-3 rounded bg-subtle border border-line space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-[#18181B]">
+                  <span className="font-semibold text-ink">
                     1. OpenEarthMap (OEM)
                   </span>
-                  <span className="font-mono-tabular text-[11px] text-emerald-700">
+                  <span className="font-mono-tabular text-[11px] text-success">
                     open-earth-map.org
                   </span>
                 </div>
@@ -1779,17 +2013,17 @@ export function TaskPipelinePage() {
                     ? '5,000 sub-meter (0.25–0.5m) georeferenced GeoTIFF tiles across 97 regions with native projected CRS (UTM / local grid) + 8-class land-cover labels.'
                     : '5,000 景 0.25–0.5m 高分航拍/亚米 GeoTIFF（自带原生投影 CRS 与仿射矩阵），涵盖全球 97 个城乡区域与 8 类地表标注，适合模型评估与地图精准对齐。'}
                 </p>
-                <div className="text-[11px] font-mono-tabular text-[#71717A] pt-1 border-t border-[#E4E7EC]">
+                <div className="text-[11px] font-mono-tabular text-ink-3 pt-1 border-t border-line">
                   OEM→LAI-LCS: Bareland→5 · Rangeland/Tree→6 · Developed/Road→3 · Water→4 · Agriculture→7 · Building→2
                 </div>
               </div>
 
-              <div className="p-3 rounded bg-[#FAFAFB] border border-[#E4E7EC] space-y-1.5">
+              <div className="p-3 rounded bg-subtle border border-line space-y-1.5">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-[#18181B]">
+                  <span className="font-semibold text-ink">
                     2. OpenAerialMap (OAM)
                   </span>
-                  <span className="font-mono-tabular text-[11px] text-sky-700">
+                  <span className="font-mono-tabular text-[11px] text-accent-ink">
                     map.openaerialmap.org
                   </span>
                 </div>
@@ -1798,7 +2032,7 @@ export function TaskPipelinePage() {
                     ? 'Open-licensed real UAV orthomosaic GeoTIFF / COG imagery worldwide. Ideal for end-to-end inference: upload GeoTIFF → model segmentation → affine pixel-to-WGS84 GeoJSON.'
                     : '全球开放的真实无人机正射拼接 GeoTIFF / COG 图库，可按地区检索下载。最适合全流程业务演示：导入真机正射图 → 自研模型切片推理 → 仿射变换转 WGS84 矢量。'}
                 </p>
-                <div className="text-[11px] font-mono-tabular text-[#71717A] pt-1 border-t border-[#E4E7EC]">
+                <div className="text-[11px] font-mono-tabular text-ink-3 pt-1 border-t border-line">
                   GeoJSON: EPSG:4326 · Area: WGS84 ellipsoid
                 </div>
               </div>
@@ -1806,7 +2040,7 @@ export function TaskPipelinePage() {
           </div>
 
           {/* Reserved API Endpoints */}
-          <div className="space-y-2 pt-2 border-t border-[#F1F3F5]">
+          <div className="space-y-2 pt-2 border-t border-line">
             <p className="leading-relaxed">
               {isEn
                 ? 'Set VITE_USE_MOCK=false in .env to switch directly from the Mock engine to your FastAPI + segmentation model backend without modifying page components:'
@@ -1824,13 +2058,13 @@ export function TaskPipelinePage() {
               ].map(([method, path, note]) => (
                 <div
                   key={path}
-                  className="px-3 py-2 rounded bg-[#FAFAFB] border border-[#E4E7EC] flex flex-col gap-0.5"
+                  className="px-3 py-2 rounded bg-subtle border border-line flex flex-col gap-0.5"
                 >
-                  <div className="flex items-center gap-2 text-[#18181B]">
-                    <span className="font-semibold text-[#1B4965]">{method}</span>
+                  <div className="flex items-center gap-2 text-ink">
+                    <span className="font-semibold text-accent-ink">{method}</span>
                     <span>{path}</span>
                   </div>
-                  <span className="text-[11px] font-sans text-[#71717A]">{note}</span>
+                  <span className="text-[11px] font-sans text-ink-3">{note}</span>
                 </div>
               ))}
             </div>

@@ -1,4 +1,4 @@
-﻿param([switch]$NoOpen, [switch]$WithModels)
+﻿param([switch]$NoOpen, [switch]$WithModels, [switch]$WithB18000)
 
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
@@ -65,6 +65,14 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Docker 引擎尚未就绪。请打开 Docker Desktop，等引擎启动后重试。' }
     if ("$engine".Trim() -ne 'linux') { throw '请在 Docker Desktop 中切换为 Linux containers 后重试。' }
     Initialize-ComposeConfig
+    if ($WithB18000) {
+        $competition = Join-Path $project 'models/b18000-ema.onnx'
+        $expectedHash = '09b54256b7f6d84e6231e1f566a71e8732f78cf902a26c0426662bd2a55b8e0c'
+        if (!(Test-Path -LiteralPath $competition -PathType Leaf) -or
+            (Get-FileHash -LiteralPath $competition -Algorithm SHA256).Hash -ne $expectedHash) {
+            throw '请按 README 下载官方 B18000 ONNX 发布附件，并保存为 models/b18000-ema.onnx。文件缺失或 SHA-256 校验失败。'
+        }
+    }
     if ($WithModels) {
         $requiredModels = @('models/hrnet-w32-loveda.onnx','models/unetformer-loveda.onnx','models/hd-net-whu.onnx')
         $missing = @($requiredModels | Where-Object { !(Test-Path -LiteralPath (Join-Path $project $_) -PathType Leaf) })
@@ -76,8 +84,8 @@ try {
         if (@($requiredModels | Where-Object { !(Test-Path -LiteralPath (Join-Path $project $_) -PathType Leaf) }).Count) {
             throw '论文模型准备未生成所需的 ONNX 文件。'
         }
-        $env:MODEL_VARIANT = 'hrnet'
     }
+    if ($WithModels -or $WithB18000) { $env:MODEL_VARIANT = 'hrnet' }
     & docker compose config --quiet
     if ($LASTEXITCODE -ne 0) { throw 'Compose 配置校验失败，请查看上方具体提示。' }
     Write-Host '正在准备数据库、后端、推理服务和前端。首次启动需要联网下载，请保留此窗口。'
@@ -89,8 +97,12 @@ try {
             $db = Invoke-RestMethod -Uri "$web/api/v1/health/db" -TimeoutSec 3
             $inference = Invoke-RestMethod -Uri 'http://127.0.0.1:8001/infer/health' -TimeoutSec 3
             $page = Invoke-WebRequest -Uri "$web/" -UseBasicParsing -TimeoutSec 3
+            $learnedReady = !($WithModels -or $WithB18000) -or ($inference.model_variant -eq 'hrnet' -and $inference.model_loaded)
+            $competitionReady = !$WithB18000 -or (@($inference.models | Where-Object {
+                $_.id -eq 'aic_b18000_ema' -and $_.available
+            }).Count -eq 1)
             if ($db.status -eq 'ok' -and $inference.status -eq 'ok' -and $page.StatusCode -eq 200 -and
-                (!$WithModels -or ($inference.model_variant -eq 'hrnet' -and $inference.model_loaded))) {
+                $learnedReady -and $competitionReady) {
                 Write-Host "软件课设已就绪。浏览器地址 $web/"
                 if (!$NoOpen) {
                     try { Start-Process "$web/" } catch { Write-Host "请用浏览器打开 $web/" }
@@ -102,6 +114,6 @@ try {
     } while ([DateTime]::UtcNow -lt $deadline)
     throw '容器已经启动，网页或后端仍未就绪。请运行 docker compose logs --tail 80 frontend backend inference。'
 } finally {
-    if ($WithModels) { $env:MODEL_VARIANT = $previousVariant }
+    if ($WithModels -or $WithB18000) { $env:MODEL_VARIANT = $previousVariant }
     Pop-Location
 }

@@ -5,11 +5,15 @@ import { useAuthStore } from '../stores/authStore';
 import {
   ApiError,
   type BBox,
+  type AuditLogEntry,
+  type BatchWriteResponse,
   type ClassId,
   type CreatePolygonRequest,
   type CreateTaskRequest,
   type ExportCrs,
   type ExportFormat,
+  type HarmonizeRequest,
+  type HarmonizeResult,
   type ImageItem,
   type ImageUploadResponse,
   type InferenceModel,
@@ -24,11 +28,14 @@ import {
   type PolygonFeature,
   type PolygonWriteResponse,
   type Progress,
+  type PolygonBatchRequest,
+  type QualityGateReport,
   type StartInferenceRequest,
   type StartInferenceResponse,
   type Stats,
   type Task,
   type TaskListParams,
+  type TrashTask,
   type UpdatePolygonRequest,
   type UpdateTaskRequest,
   type User,
@@ -38,9 +45,12 @@ import {
 
 /**
  * 全局 Mock 开关集中控制点（严格遵守 AGENTS.md §7）
- * 后续联调真实 FastAPI 后端时，只需将 USE_MOCK 改为 false（或设置 VITE_USE_MOCK=false）
+ *
+ * 默认必须是 false（连真实后端）：原来写成 `!== 'false'` 时，任何没注入
+ * VITE_USE_MOCK 的构建都会退化成 mock 数据，产物看着能点、其实一条请求都不发，
+ * 排查起来极费时间。现在只有显式 `VITE_USE_MOCK=true` 才走 mock。
  */
-export const USE_MOCK: boolean = import.meta.env.VITE_USE_MOCK !== 'false';
+export const USE_MOCK: boolean = import.meta.env.VITE_USE_MOCK === 'true';
 
 function getCurrentUserOrThrow(): User {
   const user = useAuthStore.getState().user;
@@ -130,11 +140,58 @@ export const tasksApi = {
     return data;
   },
 
-  async remove(taskId: string): Promise<void> {
+  async remove(taskId: string, reason?: string | null): Promise<void> {
     if (USE_MOCK) {
       return mockDb.deleteTask(taskId, getCurrentUserOrThrow());
     }
-    await apiClient.delete(`/tasks/${taskId}`);
+    // [加固] 删除已改为软删除：任务进回收站，30 天后由后端定时清理
+    await apiClient.delete(`/tasks/${taskId}`, {
+      params: reason ? { reason } : undefined,
+    });
+  },
+
+  /** [加固] 回收站列表（管理员看全部，其他人只看自己删的） */
+  async trash(page = 1, pageSize = 20): Promise<PaginatedResponse<TrashTask>> {
+    if (USE_MOCK) {
+      const empty: PaginatedResponse<TrashTask> = {
+        items: [],
+        total: 0,
+        page,
+        page_size: pageSize,
+      };
+      return empty;
+    }
+    const { data } = await apiClient.get<PaginatedResponse<TrashTask>>('/tasks/trash', {
+      params: { page, page_size: pageSize },
+    });
+    return data;
+  },
+
+  /** [加固] 从回收站恢复 */
+  async restore(taskId: string): Promise<Task> {
+    if (USE_MOCK) {
+      throw new ApiError(400, { code: 'MOCK_UNSUPPORTED', message: 'MOCK 环境不支持回收站', details: null });
+    }
+    const { data } = await apiClient.post<Task>(`/tasks/${taskId}/restore`);
+    return data;
+  },
+
+  /** [加固] 归档（已交付成果下架，不删数据） */
+  async archive(taskId: string): Promise<Task> {
+    if (USE_MOCK) {
+      throw new ApiError(400, { code: 'MOCK_UNSUPPORTED', message: 'MOCK 环境不支持归档', details: null });
+    }
+    const { data } = await apiClient.post<Task>(`/tasks/${taskId}/archive`);
+    return data;
+  },
+
+  /** [加固] 取消归档 */
+  async unarchive(taskId: string): Promise<Task> {
+    if (USE_MOCK) {
+      throw new ApiError(400, { code: 'MOCK_UNSUPPORTED', message: 'MOCK 环境不支持取消归档', details: null });
+    }
+    const { data } = await apiClient.post<Task>(`/tasks/${taskId}/unarchive`);
+    return data;
   },
 
   async submit(taskId: string, comment?: string | null): Promise<Task> {
@@ -214,6 +271,28 @@ export const imagesApi = {
       return mockDb.deleteImage(imageId, getCurrentUserOrThrow());
     }
     await apiClient.delete(`/images/${imageId}`);
+  },
+
+  /**
+   * 契约 §4.3 #15：POST /api/v1/tasks/{id}/harmonize
+   * 把本期影像灰度对齐到参考期；会重写底图，耗时随影像体积增长，故单独放宽超时。
+   */
+  async harmonize(taskId: string, payload: HarmonizeRequest): Promise<HarmonizeResult> {
+    if (USE_MOCK) {
+      // mock 没有真实像素可算，返回一次「空成功」，让页面流程可完整走通而不误报失败
+      return {
+        images: [],
+        method: 'histogram_match',
+        gain: 1,
+        offset: 0,
+        reference_task_id: payload.reference_task_id,
+        normalized: 0,
+      };
+    }
+    const { data } = await apiClient.post<HarmonizeResult>(`/tasks/${taskId}/harmonize`, payload, {
+      timeout: 120_000,
+    });
+    return data;
   },
 
   async getPreviewUrl(image: ImageItem): Promise<string> {
@@ -318,9 +397,10 @@ export const inferenceApi = {
 export const polygonsApi = {
   async list(
     taskId: string,
-    opts?: { version?: number; bbox?: BBox; class_ids?: ClassId[] },
+    opts?: { version?: number; bbox?: BBox; class_ids?: ClassId[]; image_id?: string; simplify?: number; limit?: number },
   ): Promise<PolygonCollection> {
     if (USE_MOCK) {
+      if (opts?.image_id) throw new ApiError(400, {code: 'MOCK_UNSUPPORTED', message: '演示模式仅支持全任务成果', details: null});
       return mockDb.listPolygons(taskId, getCurrentUserOrThrow(), {
         bbox: opts?.bbox,
         class_ids: opts?.class_ids,
@@ -331,6 +411,10 @@ export const polygonsApi = {
         version: opts?.version,
         bbox: opts?.bbox ? opts.bbox.join(',') : undefined,
         class_ids: opts?.class_ids?.length ? opts.class_ids.join(',') : undefined,
+        image_id: opts?.image_id,
+        // simplify 单位是米：缩得很远时让后端下发抽稀过的几何，否则 5000 个图斑要传几十 MB
+        simplify: opts?.simplify && opts.simplify > 0 ? opts.simplify : undefined,
+        limit: opts?.limit,
       },
     });
     return data;
@@ -381,6 +465,22 @@ export const polygonsApi = {
   },
 
   /**
+   * [加固] 批量赋类 / 批量删除：一次事务只产生一个版本。
+   * 逐个 PATCH 时每个图斑都会 bump current_version，选 50 块就产生 50 个版本，
+   * 版本链会立刻不可读；所以批量必须走这个单一 ops 事务入口。
+   */
+  async batch(taskId: string, payload: PolygonBatchRequest): Promise<BatchWriteResponse> {
+    if (USE_MOCK) {
+      throw new ApiError(400, { code: 'MOCK_UNSUPPORTED', message: 'MOCK 环境不支持批量编辑', details: null });
+    }
+    const { data } = await apiClient.post<BatchWriteResponse>(
+      `/tasks/${taskId}/polygons/batch`,
+      payload,
+    );
+    return data;
+  },
+
+  /**
    * 仅 Mock 模式可用：在后台模拟其他用户写入，供验证 409 VERSION_CONFLICT 处理链路
    */
   simulateExternalConflict(taskId: string): number {
@@ -394,9 +494,10 @@ export const polygonsApi = {
 export const statsApi = {
   async get(
     taskId: string,
-    opts?: { version?: number; bbox?: BBox; ids?: string[] },
+    opts?: { version?: number; bbox?: BBox; ids?: string[]; image_id?: string },
   ): Promise<Stats> {
     if (USE_MOCK) {
+      if (opts?.image_id) throw new ApiError(400, {code: 'MOCK_UNSUPPORTED', message: '演示模式仅支持全任务成果', details: null});
       return mockDb.getStats(taskId, getCurrentUserOrThrow(), {
         bbox: opts?.bbox,
         ids: opts?.ids,
@@ -407,6 +508,7 @@ export const statsApi = {
         version: opts?.version,
         bbox: opts?.bbox ? opts.bbox.join(',') : undefined,
         ids: opts?.ids?.length ? opts.ids.join(',') : undefined,
+        image_id: opts?.image_id,
       },
     });
     return data;
@@ -419,6 +521,27 @@ export const versionsApi = {
       return mockDb.listVersions(taskId, getCurrentUserOrThrow());
     }
     const { data } = await apiClient.get<{ items: Version[] }>(`/tasks/${taskId}/versions`);
+    return data;
+  },
+
+  /** 回到某个历史版本：后端会生成一个新版本（不是删历史），所以撤销也是可追溯的。 */
+  async restore(
+    taskId: string,
+    version: number,
+    reason: string,
+    baseVersion: number,
+  ): Promise<{ version: number }> {
+    if (USE_MOCK) {
+      throw new ApiError(400, {
+        code: 'MOCK_UNSUPPORTED',
+        message: '演示模式下不支持版本回退',
+        details: null,
+      });
+    }
+    const { data } = await apiClient.post<{ version: number }>(
+      `/tasks/${taskId}/versions/${version}/restore`,
+      { baseVersion, reason },
+    );
     return data;
   },
 };
@@ -510,7 +633,7 @@ function parseContentDispositionFilename(header: string | undefined, fallback: s
 export const exportApi = {
   async downloadVector(
     taskId: string,
-    opts: { format: ExportFormat; crs?: ExportCrs; version?: number },
+    opts: { format: ExportFormat; crs?: ExportCrs; version?: number; image_id?: string },
   ): Promise<{ blob: Blob; filename: string; isMock: boolean }> {
     const crs: ExportCrs = opts.crs ?? 'EPSG:4326';
     const ext = opts.format === 'geojson' ? 'geojson' : opts.format === 'kml' ? 'kml' : 'zip';
@@ -524,6 +647,7 @@ export const exportApi = {
     }
 
     if (USE_MOCK) {
+      if (opts?.image_id) throw new ApiError(400, {code: 'MOCK_UNSUPPORTED', message: '演示模式仅支持全任务成果', details: null});
       const user = getCurrentUserOrThrow();
       const task = await mockDb.getTask(taskId, user);
       const collection = await mockDb.listPolygons(taskId, user);
@@ -586,6 +710,7 @@ export const exportApi = {
         format: opts.format,
         crs,
         version: opts.version,
+        image_id: opts.image_id,
       },
       responseType: 'blob',
     });
@@ -696,13 +821,29 @@ export const notificationsApi = {
 
 /** [扩展] 图斑级审核问题（契约 §4.10）。 */
 export const issuesApi = {
-  async list(taskId: string, opts?: { status?: string }): Promise<ReviewIssue[]> {
+  async list(
+    taskId: string,
+    opts?: { status?: string; source?: 'manual' | 'quality_gate'; sort?: 'confidence' },
+  ): Promise<ReviewIssue[]> {
     if (USE_MOCK) {
       return [];
     }
     const { data } = await apiClient.get<ReviewIssue[]>(`/tasks/${taskId}/issues`, {
-      params: { status: opts?.status || undefined },
+      params: {
+        status: opts?.status || undefined,
+        source: opts?.source || undefined,
+        sort: opts?.sort || undefined,
+      },
     });
+    return data;
+  },
+
+  /** 待处理数按来源拆分：审核队列的 "待处理 (M) / 系统自检 (N)" 两个 tab 各取一个。 */
+  async counts(taskId: string): Promise<Record<string, number>> {
+    if (USE_MOCK) {
+      return {};
+    }
+    const { data } = await apiClient.get<Record<string, number>>(`/tasks/${taskId}/issues/counts`);
     return data;
   },
 
@@ -744,6 +885,72 @@ export const issuesApi = {
       throw new Error('演示模式不支持审核问题，请连接真实后端');
     }
     const { data } = await apiClient.post<ReviewIssue>(`/issues/${issueId}/cancel`);
+    return data;
+  },
+};
+
+/**
+ * [加固] 审计日志：所有写操作（以及失败请求）都被后端 AuditInterceptor 记一条，
+ * 管理员可在此追溯"谁在什么时候改了哪个任务/图斑、改动前后是什么"。
+ */
+export const auditApi = {
+  async list(params: {
+    page?: number;
+    page_size?: number;
+    action?: string;
+    actor?: string;
+    target_id?: string;
+  } = {}): Promise<PaginatedResponse<AuditLogEntry>> {
+    if (USE_MOCK) {
+      const empty: PaginatedResponse<AuditLogEntry> = {
+        items: [],
+        total: 0,
+        page: params.page ?? 1,
+        page_size: params.page_size ?? 20,
+      };
+      return empty;
+    }
+    const { data } = await apiClient.get<PaginatedResponse<AuditLogEntry>>('/audit-logs', {
+      params: {
+        page: params.page ?? 1,
+        page_size: params.page_size ?? 20,
+        action: params.action || undefined,
+        actor: params.actor || undefined,
+        target_id: params.target_id || undefined,
+      },
+    });
+    return data;
+  },
+};
+
+/**
+ * [扩展] 基期质量门：在拿这份成果做变化分析之前先自检一遍。
+ *
+ * <p>为什么只有 POST：结果已经落到 review_issues（source=quality_gate），页面刷新后
+ * 走 issuesApi.list(taskId, { source: 'quality_gate' }) 就能拿回来，不需要另存报告。</p>
+ */
+export const qualityGateApi = {
+  async run(taskId: string): Promise<QualityGateReport> {
+    if (USE_MOCK) {
+      return {
+        task_id: taskId,
+        version: 1,
+        ran_at: new Date().toISOString(),
+        summary: {
+          severe: 0,
+          warning: 0,
+          info: 0,
+          checked: 4,
+          coverage_ratio: 1,
+          weighted_confidence: 1,
+        },
+        findings: [],
+        open_by_source: {},
+      };
+    }
+    const { data } = await apiClient.post<QualityGateReport>(`/tasks/${taskId}/quality-gate`, {}, {
+      timeout: 120_000,
+    });
     return data;
   },
 };

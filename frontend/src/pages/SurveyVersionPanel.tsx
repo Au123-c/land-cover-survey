@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { GeoJSON } from 'react-leaflet';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { versionsApi } from '../api/endpoints';
+import { imagesApi, polygonsApi, versionsApi } from '../api/endpoints';
 import { surveyTools } from '../api/surveyTools';
 import { canEditTaskPolygons, CHANGE_TYPE_LABELS, LAND_COVER_MAP } from '../constants/landCover';
 import { useAuthStore } from '../stores/authStore';
@@ -9,6 +9,10 @@ import { compareParcels, type ParcelChange } from '../utils/surveyVersions';
 import { SurveyMap } from '../components/SurveyMap';
 import { mainButton, panel, toolButton, VersionSelect } from '../components/SurveyControls';
 import type { Task } from '../types/api';
+
+function token(name: string): string {
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+}
 
 export function SurveyVersionPanel({ task }: { task: Task }) {
   const user = useAuthStore((s) => s.user);
@@ -21,9 +25,16 @@ export function SurveyVersionPanel({ task }: { task: Task }) {
   const [selected, select] = useState<string | null>(null);
   const [page, setPage] = useState(0);
   const [filter, setFilter] = useState('全部');
+  const [imageId, setImageId] = useState('');
+  const images = useQuery({ queryKey: ['images',task.id], queryFn: () => imagesApi.list(task.id), enabled: task.image_count > 1 });
+  const scene = images.data?.items.find((image) => image.id === imageId);
   const history = useQuery({ queryKey: ['versions',task.id], queryFn: () => versionsApi.list(task.id) });
-  const before = useQuery({ queryKey: ['snapshot',task.id,from], queryFn: () => surveyTools.snapshot(task.id,from) });
-  const after = useQuery({ queryKey: ['snapshot',task.id,to], queryFn: () => surveyTools.snapshot(task.id,to) });
+  const snapshot = (version: number) => ({
+    queryKey: ['snapshot',task.id,version,...(scene ? [scene.id] : [])],
+    queryFn: () => scene ? polygonsApi.list(task.id, { version, image_id: scene.id }) : surveyTools.snapshot(task.id,version),
+  });
+  const before = useQuery(snapshot(from));
+  const after = useQuery(snapshot(to));
   const changes = useMemo(() => before.data && after.data ? compareParcels(before.data.features,after.data.features) : [],[before.data,after.data]);
   const filtered = changes.filter((item) => filter === '全部' || item.kind === filter);
   const focused = changes.find((c) => c.id === selected);
@@ -49,35 +60,44 @@ export function SurveyVersionPanel({ task }: { task: Task }) {
       <div className="flex flex-wrap items-center gap-4">
         <VersionSelect label="基准" current={task.current_version} value={from} onChange={(v) => {resetSelection();setFrom(v);}}/>
         <VersionSelect label="对照" current={task.current_version} value={to} onChange={(v) => {resetSelection();setTo(v);}}/>
-        <span className="text-sm text-slate-600">从基准到对照，按图斑编号逐一比对。</span>
+        {task.image_count > 1 && <label className="flex items-center gap-2 text-sm">对比影像
+          <select className={toolButton + ' max-w-64'} value={scene?.id ?? ''} disabled={!images.data || restore.isPending}
+            onChange={(event) => {resetSelection();setImageId(event.target.value);}}>
+            <option value="">全部影像</option>
+            {images.data?.items.map((item, index) => <option key={item.id} value={item.id}>{index + 1}. {item.filename}</option>)}
+          </select>
+        </label>}
+        <span className="text-sm text-ink-2">从基准到对照，按图斑编号逐一比对。</span>
       </div>
       {before.data && after.data && <div className="flex flex-wrap gap-2">{summaries.map((f) =>
         <button key={f} className={filter === f ? mainButton : toolButton} aria-pressed={filter===f}
           onClick={() => {setFilter(f);setPage(0);select(null);}}>{f} {f === '全部' ? changes.length : changes.filter((c) => c.kind === f).length}</button>)}</div>}
       {error && <p role="alert">{error.message}</p>}
+      {images.error && <p role="alert" className="text-sm text-danger">影像列表读取失败。{images.error.message}</p>}
     </section>
     <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_360px]">
       <section className={panel}><h2 className="font-semibold">变更位置</h2>
-        <SurveyMap task={task} focus={focused?.after?.geometry ?? focused?.before?.geometry}>
+        <SurveyMap task={task} scene={scene} focus={focused?.after?.geometry ?? focused?.before?.geometry}>
           {filtered.map((c) => <ChangeLayers key={[from,to,c.id].join('-')} change={c} selected={selected === c.id} onSelect={() => select(c.id)}/>)}
         </SurveyMap>
-        <div className="flex flex-wrap gap-4 text-sm"><span className="text-rose-700">虚线 · 基准边界</span><span className="text-teal-800">实线 · 对照边界</span></div>
+        <div className="flex flex-wrap gap-4 text-sm"><span className="text-danger">虚线 · 基准边界</span><span className="text-success">实线 · 对照边界</span></div>
       </section>
       <section className={panel}><h2 className="font-semibold">图斑变更清单</h2>
-        <p className="text-xs text-slate-600">点击图斑可定位。修改包括类别、边界或来源属性的变化。</p>
+        <p className="text-xs text-ink-2">点击图斑可定位。修改包括类别、边界或来源属性的变化。</p>
         {before.isPending || after.isPending ? <p>正在读取快照…</p> : !error && filtered.length === 0 ?
           <p className="text-sm">{from === to ? '两个选择指向同一版本。' : '所选条件下没有图斑差异。'}</p> : null}
         <div className="max-h-72 overflow-auto">{slice.map((c) => <button key={c.id} onClick={() => select(c.id)}
-          className={'block w-full border-b border-slate-100 px-2 py-2 text-left text-sm hover:bg-slate-50 ' + (c.id === selected ? 'bg-sky-50' : '')}>
+          className={'block w-full border-b border-line px-2 py-2 text-left text-sm hover:bg-raised ' + (c.id === selected ? 'bg-accent-soft' : '')}>
           <strong>{c.kind}</strong> · {classLabel(c)} {c.labels.join('、')}
-          <span className="block font-mono text-xs text-slate-500">{c.id}</span></button>)}</div>
+          <span className="block font-mono text-xs text-ink-3">{c.id}</span></button>)}</div>
         {filtered.length > 20 && <div className="flex items-center gap-2 text-xs"><button className={toolButton} disabled={page === 0} onClick={() => setPage(page-1)}>上一页</button>
           {page+1} / {Math.ceil(filtered.length/20)}<button className={toolButton} disabled={(page+1)*20 >= filtered.length} onClick={() => setPage(page+1)}>下一页</button></div>}
       </section>
     </div>
     {canEditTaskPolygons(task,user) && from < task.current_version && <section className={panel}>
       <h2 className="font-semibold">恢复基准版本</h2>
-      {confirm ? <form className="space-y-2" onSubmit={(e) => { e.preventDefault(); if (reason.trim()) restore.mutate({...confirm,reason:reason.trim()}); }}>
+      {scene ? <p className="text-sm text-ink-2">恢复会应用到整个任务。请切换到「全部影像」后操作。</p>
+      : confirm ? <form className="space-y-2" onSubmit={(e) => { e.preventDefault(); if (reason.trim()) restore.mutate({...confirm,reason:reason.trim()}); }}>
         <p className="text-sm">将 v{confirm.target} 的全部图斑复制成 v{confirm.base + 1}，已有版本均可继续查阅。</p>
         <label className="block text-sm">恢复原因<input className="ml-2 w-64 max-w-full rounded border p-2" value={reason} maxLength={200} required onChange={(e) => setReason(e.target.value)}/></label>
         <div className="flex gap-2"><button className={mainButton} disabled={!reason.trim() || restore.isPending || confirm.base !== task.current_version}>确认恢复</button>
@@ -89,10 +109,10 @@ export function SurveyVersionPanel({ task }: { task: Task }) {
     {notice && <p role="status" className={panel}>{notice}</p>}
     <section className={panel}><h2 className="font-semibold">版本与审核记录</h2>
       {history.error && <p role="alert">{history.error.message}</p>}
-      <ol className="max-h-72 overflow-auto divide-y divide-slate-100">{history.data?.items.map((entry,i) =>
+      <ol className="max-h-72 overflow-auto divide-y divide-line">{history.data?.items.map((entry,i) =>
         <li key={i} className="flex flex-wrap gap-x-3 gap-y-1 py-2 text-sm"><strong>v{entry.version}</strong>
           <span>{CHANGE_TYPE_LABELS[entry.change_type]}</span><span>{entry.change_log}</span>
-          <span className="text-slate-500">{entry.changed_by?.username ?? '系统'} · {new Date(entry.changed_at).toLocaleString()}</span></li>)}</ol>
+          <span className="text-ink-3">{entry.changed_by?.username ?? '系统'} · {new Date(entry.changed_at).toLocaleString()}</span></li>)}</ol>
     </section>
   </>;
 }
@@ -100,7 +120,7 @@ export function SurveyVersionPanel({ task }: { task: Task }) {
 function ChangeLayers({change,selected,onSelect}: {change: ParcelChange; selected: boolean; onSelect: () => void}) {
   const events = {click:onSelect};
   return <>
-    {change.after && <GeoJSON data={change.after.geometry} style={{color:'#087e74',fillOpacity:selected?0.42:0.2,weight:selected?4:2}} eventHandlers={events}/>}
-    {change.before && <GeoJSON data={change.before.geometry} style={{color:'#be3153',fillOpacity:change.after?0:0.15,weight:selected?4:2,dashArray:'6 5'}} eventHandlers={events}/>}
+    {change.after && <GeoJSON data={change.after.geometry} style={{color:token('--gis-success'),fillOpacity:selected?0.42:0.2,weight:selected?4:2}} eventHandlers={events}/>}
+    {change.before && <GeoJSON data={change.before.geometry} style={{color:token('--gis-danger'),fillOpacity:change.after?0:0.15,weight:selected?4:2,dashArray:'6 5'}} eventHandlers={events}/>}
   </>;
 }

@@ -33,10 +33,11 @@ public class StatsController {
                         @PathVariable UUID taskId,
                         @RequestParam(required = false) Integer version,
                         @RequestParam(required = false) String bbox,
-                        @RequestParam(required = false) String ids) {
+                        @RequestParam(required = false) String ids,
+                        @RequestParam(name="image_id", required=false) UUID imageId) {
         TaskRow task = tasks.getForView(principal, taskId);
         int selected = TaskState.resolveReadableVersion(task, version);
-        return stats.get(taskId, selected, parseBbox(bbox), parseIds(ids));
+        return stats.get(taskId, selected, parseBbox(bbox), parseIds(ids), imageId);
     }
 
     private double[] parseBbox(String text) {

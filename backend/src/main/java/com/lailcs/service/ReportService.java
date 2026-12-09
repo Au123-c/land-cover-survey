@@ -10,11 +10,14 @@ import com.lailcs.domain.Rows.ImageRow;
 import com.lailcs.domain.Rows.TaskRow;
 import com.lailcs.dto.StatsDtos.ReportOut;
 import com.lailcs.repo.ImageRepository;
+import com.lailcs.repo.PolygonRepository;
 import com.lailcs.repo.StatsRepository;
 import com.lailcs.repo.StatsRepository.StatsRow;
+import com.lowagie.text.Chunk;
 import com.lowagie.text.Document;
 import com.lowagie.text.Element;
 import com.lowagie.text.Font;
+import com.lowagie.text.Image;
 import com.lowagie.text.PageSize;
 import com.lowagie.text.Paragraph;
 import com.lowagie.text.Phrase;
@@ -30,7 +33,7 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
-import java.io.FileOutputStream;
+import java.awt.Color;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -59,19 +62,21 @@ public class ReportService {
     private final StringRedisTemplate redis;
     private final StatsRepository stats;
     private final ImageRepository images;
+    private final PolygonRepository polygons;
     private final AppProperties props;
     private final ObjectMapper json;
 
     public ReportService(StringRedisTemplate redis, StatsRepository stats, ImageRepository images,
-                         AppProperties props, ObjectMapper json) {
+                         PolygonRepository polygons, AppProperties props, ObjectMapper json) {
         this.redis = redis;
         this.stats = stats;
         this.images = images;
+        this.polygons = polygons;
         this.props = props;
         this.json = json;
     }
 
-    public ReportOut create(TaskRow task, int version, String mapSnapshot) {
+    public ReportOut create(TaskRow task, int version, String mapSnapshot, boolean includeMap) {
         UUID reportId = UUID.randomUUID();
         ObjectNode node = json.createObjectNode();
         node.put("id", reportId.toString());
@@ -84,7 +89,9 @@ public class ReportService {
         try {
             Path file = path(reportId);
             Files.createDirectories(file.getParent());
-            buildPdf(task, version, file, mapSnapshot);
+            try (var stream = Files.newOutputStream(file)) {
+                writePdf(task, version, stream, mapSnapshot, includeMap);
+            }
             node.put("status", "ready");
             node.put("download_url", "/api/v1/tasks/" + task.id() + "/report/" + reportId + "?download=1");
             store(reportId, node);
@@ -129,13 +136,12 @@ public class ReportService {
     // ---------------- PDF ----------------
 
     @Transactional(readOnly = true)
-    public void buildPdf(TaskRow task, int version, Path out, String mapSnapshot) throws Exception {
-        try (var stream = new FileOutputStream(out.toFile())) {
-            writePdf(task, version, stream, mapSnapshot);
-        }
+    void writePdf(TaskRow task, int version, java.io.OutputStream out, String mapSnapshot) throws Exception {
+        writePdf(task, version, out, mapSnapshot, true);
     }
 
-    void writePdf(TaskRow task, int version, java.io.OutputStream out, String mapSnapshot) throws Exception {
+    private void writePdf(TaskRow task, int version, java.io.OutputStream out,
+                          String mapSnapshot, boolean includeMap) throws Exception {
         Font title = font(18, Font.BOLD);
         Font body = font(11, Font.NORMAL);
         Font head = font(11, Font.BOLD);
@@ -171,24 +177,8 @@ public class ReportService {
                 DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss XXX")), head, body);
         doc.add(info);
 
-        // 地图截图（选填）：前端把当前地图 canvas 转 base64 PNG 传进来，直接嵌进报告
-        byte[] snapshot = decodeSnapshot(mapSnapshot);
-        if (snapshot != null) {
-            try {
-                com.lowagie.text.Image img = com.lowagie.text.Image.getInstance(snapshot);
-                img.scaleToFit(doc.right() - doc.left(), 210);
-                img.setAlignment(Element.ALIGN_CENTER);
-                Paragraph mapCaption = new Paragraph(16, "调查区域示意图", head);
-                mapCaption.setSpacingBefore(10);
-                mapCaption.setSpacingAfter(6);
-                doc.add(mapCaption);
-                doc.add(img);
-            } catch (Exception e) {
-                log.warn("地图截图解析失败，忽略该图: {}", e.toString());
-            }
-        }
-
         List<ImageRow> imgs = images.listByTask(task.id());
+        if (includeMap) addMap(doc, head, body, task.id(), version, imgs, mapSnapshot);
         PdfPTable imageTable = new PdfPTable(new float[]{2.6f, 1.1f, 1.25f, 1.05f});
         imageTable.setWidthPercentage(100);
         imageTable.setSpacingBefore(12);
@@ -234,6 +224,55 @@ public class ReportService {
         }
         doc.add(statTable);
         doc.close();
+    }
+
+    private void addMap(Document doc, Font head, Font body, UUID taskId, int version,
+                        List<ImageRow> images, String mapSnapshot) throws Exception {
+        Image diagram = null;
+        byte[] snapshot = decodeSnapshot(mapSnapshot);
+        if (snapshot != null) {
+            try {
+                diagram = Image.getInstance(snapshot);
+            } catch (Exception e) {
+                log.warn("地图截图解析失败，按报告版本重新绘制: {}", e.toString());
+            }
+        }
+
+        boolean generated = diagram == null;
+        boolean hasLegend = false;
+        if (generated) {
+            var features = polygons.listByVersion(taskId, version, null, null);
+            byte[] png = ReportMapRenderer.png(features, images);
+            if (png != null) diagram = Image.getInstance(png);
+            hasLegend = !features.isEmpty();
+        }
+
+        Paragraph caption = new Paragraph(16, "调查区域示意图 · v" + version, head);
+        caption.setSpacingBefore(10);
+        caption.setSpacingAfter(6);
+        doc.add(caption);
+        if (diagram == null) {
+            doc.add(new Paragraph(16, "此版本没有可定位的影像范围或图斑。", body));
+            return;
+        }
+
+        diagram.scaleToFit(doc.right() - doc.left(), hasLegend ? 175 : 210);
+        diagram.setAlignment(Element.ALIGN_CENTER);
+        doc.add(diagram);
+        if (hasLegend) {
+            Paragraph legend = new Paragraph(14);
+            legend.setAlignment(Element.ALIGN_CENTER);
+            legend.setSpacingBefore(4);
+            Font label = new Font(body.getBaseFont(), 9);
+            for (int id : Classes.VALID_IDS) {
+                Font swatch = new Font(body.getBaseFont(), 9, Font.NORMAL, Color.decode(Classes.color(id)));
+                legend.add(new Chunk("■ ", swatch));
+                legend.add(new Chunk(Classes.cnName(id) + "   ", label));
+            }
+            doc.add(legend);
+        } else if (generated) {
+            doc.add(new Paragraph(16, "此版本尚无图斑，图中标示影像覆盖范围。", body));
+        }
     }
 
     /**

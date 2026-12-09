@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { invalidateTaskWorkspace } from '../hooks/useTaskWorkspace';
 import {
   ArrowLeft,
   BarChart3,
@@ -15,6 +16,7 @@ import {
   EyeOff,
   FileCheck2,
   History,
+  Keyboard,
   Layers,
   LogOut,
   Maximize2,
@@ -44,14 +46,24 @@ import {
   canReviewTask,
   canViewTaskPolygons,
 } from '../constants/landCover';
-import { ApiError, type BBox, type ClassId, type PolygonFeature } from '../types/api';
+import {
+  ApiError,
+  type BBox,
+  type ClassId,
+  type PolygonFeature,
+} from '../types/api';
 import { useI18n } from '../i18n/translations';
 import { useAuthStore } from '../stores/authStore';
 import { useToastStore } from '../stores/toastStore';
 import { useUiStore } from '../stores/uiStore';
 import { BrandLogo } from '../components/BrandLogo';
-import { ReviewIssuesPanel } from '../components/ReviewIssuesPanel';
+import { LowConfidenceDirectory } from '../components/LowConfidenceDirectory';
 import { ThemeLangControls } from '../components/ThemeLangControls';
+import { Button } from '../components/ui/Button';
+import { Modal } from '../components/ui/Modal';
+import { useKeyboardShortcuts } from '../hooks/useKeyboardShortcuts';
+import { WorkspaceIssuesPanel } from '../components/review/WorkspaceIssuesPanel';
+import { formatDateTime, formatMonthDayTime } from '../utils/format';
 import {
   BASEMAP_OPTIONS,
   GisMapCanvas,
@@ -62,6 +74,7 @@ import { MiniStatsChart } from '../components/map/MiniStatsChart';
 import { PrecisionSlider } from '../components/map/PrecisionSlider';
 
 const DEFAULT_FALLBACK_BBOX: BBox = [120.049, 30.268, 120.064, 30.278];
+const ARCHIVE_IMAGE_ORDER = new Intl.Collator('zh-CN', { numeric: true });
 
 const QUICK_REJECT_TEMPLATES = [
   '存在低置信度误判地块尚未人工修正',
@@ -76,14 +89,21 @@ const QC_CHECKLIST_ITEMS = [
   { id: 'stats', label: '面积分布合理：7 类地表占比与测区实地特征相符' },
 ] as const;
 
-function formatTimeFull(iso: string | null): string {
-  if (!iso) return '—';
-  return iso.slice(0, 16).replace('T', ' ');
-}
-
-function formatTimeShort(iso: string): string {
-  return iso.slice(5, 16).replace('T', ' ');
-}
+/** 快捷键说明面板的数据：两列（按键 / 作用），与 useKeyboardShortcuts 的绑定保持一一对应。 */
+const SHORTCUT_ROWS: readonly { keys: readonly string[]; description: string }[] = [
+  { keys: ['j'], description: '下一条：在「重点抽查清单」中下移选中图斑，到末尾停住（不循环）' },
+  { keys: ['k'], description: '上一条：在「重点抽查清单」中上移选中图斑，到开头停住（不循环）' },
+  { keys: ['a'], description: '审核通过：展开现有「通过并归档」确认，再按一次 a 执行确认归档' },
+  { keys: ['r'], description: '驳回：走现有驳回流程；尚未填写审核意见时会自动定位到意见框' },
+  { keys: ['f'], description: '聚焦「审核问题」面板，并选中第一条问题' },
+  {
+    keys: ['1–7'],
+    description:
+      '把选中图斑改为对应 class_id（1 背景 · 2 建筑 · 3 道路 · 4 水体 · 5 裸地 · 6 植被 · 7 农田）',
+  },
+  { keys: ['?'], description: '打开 / 关闭本快捷键说明' },
+  { keys: ['Esc'], description: '关闭快捷键说明' },
+];
 
 function resolveUserDisplay(username?: string | null, fallbackName?: string | null): string {
   if (!username) return fallbackName ?? '—';
@@ -101,17 +121,22 @@ interface ReviewWorkspacePageProps {
 export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
   const { id: taskId = 't-2026-xixi-08' } = useParams<{ id: string }>();
   const navigate = useNavigate();
+  const [search, setSearch] = useSearchParams();
   const queryClient = useQueryClient();
   const user = useAuthStore((s) => s.user);
   const logout = useAuthStore((s) => s.logout);
   const pushToast = useToastStore((s) => s.push);
   const theme = useUiStore((s) => s.theme);
-  const { t } = useI18n();
+  const { t, lang } = useI18n();
 
   const isDeliverableMode = mode === 'deliverable' || user?.role === 'admin';
+  const archiveImageView = isDeliverableMode && !USE_MOCK;
 
   const mapCmdRef = useRef<MapCommandHandle | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  // 键盘提示的定时器 + 改类目用的“当前版本”：连续改类时不必等 task 查询刷新即可拿到新 base_version
+  const hintTimerRef = useRef<number | null>(null);
+  const polygonBaseVersionRef = useRef<number | null>(null);
 
   const [leftOpen, setLeftOpen] = useState(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 960 : true,
@@ -126,7 +151,7 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
 
   // Inspection & layer visibility controls (Esri Satellite imagery as primary reference map)
   const [basemap, setBasemap] = useState<BasemapId>('satellite');
-  const [showOrtho, setShowOrtho] = useState(false);
+  const [showOrtho, setShowOrtho] = useState(archiveImageView);
   const [orthoOpacity, setOrthoOpacity] = useState(0.65);
   const [vectorOpacity, setVectorOpacity] = useState(0.42);
   const [blinkHideVectors, setBlinkHideVectors] = useState(false);
@@ -138,12 +163,14 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
 
   // Selection, hover, viewport
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [shortcutParcel, setShortcutParcel] = useState<PolygonFeature | null>(null);
   const [hoveredFeature, setHoveredFeature] = useState<PolygonFeature | null>(null);
   const [cursorLngLat, setCursorLngLat] = useState<[number, number] | null>(null);
   const [mapZoom, setMapZoom] = useState(16);
   const [viewportBBox, setViewportBBox] = useState<BBox | null>(null);
   const [statsScope, setStatsScope] = useState<'task' | 'bbox' | 'ids'>('task');
   const [imagePreviews, setImagePreviews] = useState<Record<string, string>>({});
+  const [failedPreviews, setFailedPreviews] = useState<ReadonlySet<string>>(() => new Set());
 
   // Reviewer QC checklist & inline verdict state (reset when switching taskId)
   const [checkedParcelIds, setCheckedParcelIds] = useState<Set<string>>(() => new Set());
@@ -152,8 +179,33 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
   const [commentError, setCommentError] = useState<string | null>(null);
   const [confirmApproveOpen, setConfirmApproveOpen] = useState(false);
 
+  // 键盘流：说明面板开关 + 地图上方的非打断提示（不抢焦点、不弹 toast 队列）
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  // Modal 的 effect 依赖 onClose，用稳定引用避免每次渲染重挂 effect、把焦点重新抢回关闭按钮
+  const closeShortcuts = useCallback(() => setShortcutsOpen(false), []);
+  const [shortcutHint, setShortcutHint] = useState<string | null>(null);
+
+  const showShortcutHint = (message: string) => {
+    setShortcutHint(message);
+    if (hintTimerRef.current !== null) {
+      window.clearTimeout(hintTimerRef.current);
+    }
+    hintTimerRef.current = window.setTimeout(() => {
+      setShortcutHint(null);
+      hintTimerRef.current = null;
+    }, 2000);
+  };
+
+  useEffect(
+    () => () => {
+      if (hintTimerRef.current !== null) window.clearTimeout(hintTimerRef.current);
+    },
+    [],
+  );
+
   useEffect(() => {
     setSelectedId(null);
+    setShortcutParcel(null);
     setHoveredFeature(null);
     setCheckedParcelIds(new Set());
     setCheckedCriteria(new Set());
@@ -161,6 +213,8 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
     setCommentError(null);
     setConfirmApproveOpen(false);
     setRightTab('verdict');
+    setShortcutHint(null);
+    polygonBaseVersionRef.current = null;
   }, [taskId]);
 
   useEffect(() => {
@@ -209,10 +263,24 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
     enabled: Boolean(task && user),
   });
 
+  const images = useMemo(() => {
+    const items = imagesQuery.data?.items ?? [];
+    if (!archiveImageView) return items;
+    return [...items].sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at)
+      || ARCHIVE_IMAGE_ORDER.compare(a.filename, b.filename) || a.id.localeCompare(b.id));
+  }, [archiveImageView, imagesQuery.data]);
+  const requestedImage = archiveImageView ? search.get('imageId') : null;
+  const activeImage = archiveImageView && requestedImage !== 'all'
+    ? images.find((image) => image.id === requestedImage) ?? images[0] : undefined;
+  const activeImageId = activeImage?.id;
+  const sceneImages = useMemo(() => activeImage ? [activeImage] : images, [activeImage, images]);
+  const imageScopeReady = !archiveImageView || imagesQuery.isSuccess;
+  const statsHref = `/tasks/${taskId}/stats${activeImageId ? `?imageId=${encodeURIComponent(activeImageId)}` : ''}`;
+
   const polygonsQuery = useQuery({
-    queryKey: ['task-polygons', taskId, user?.id],
-    queryFn: () => polygonsApi.list(taskId),
-    enabled: Boolean(viewAllowed && user),
+    queryKey: ['task-polygons', taskId, user?.id, activeImageId],
+    queryFn: () => polygonsApi.list(taskId, { image_id: activeImageId }),
+    enabled: Boolean(viewAllowed && user && imageScopeReady),
   });
 
   const statsQuery = useQuery({
@@ -221,16 +289,18 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
       taskId,
       user?.id,
       task?.current_version,
+      activeImageId,
       statsScope,
       statsScope === 'bbox' ? viewportBBox : null,
       statsScope === 'ids' ? selectedId : null,
     ],
     queryFn: () =>
       statsApi.get(taskId, {
+        image_id: activeImageId,
         bbox: statsScope === 'bbox' && viewportBBox ? viewportBBox : undefined,
         ids: statsScope === 'ids' && selectedId ? [selectedId] : undefined,
       }),
-    enabled: Boolean(viewAllowed && user) && (statsScope !== 'ids' || Boolean(selectedId)),
+    enabled: Boolean(viewAllowed && user && imageScopeReady) && (statsScope !== 'ids' || Boolean(selectedId)),
   });
 
   const versionsQuery = useQuery({
@@ -240,31 +310,39 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
   });
 
   useEffect(() => {
-    const items = imagesQuery.data?.items ?? [];
-    if (items.length === 0) return;
     let cancelled = false;
-    Promise.all(
-      items.map(async (img) => {
-        const url = await imagesApi.getPreviewUrl(img);
-        return [img.id, url] as const;
-      }),
-    ).then((entries) => {
-      if (cancelled) return;
-      const next: Record<string, string> = {};
-      let hasRealUploadedBlob = false;
-      entries.forEach(([id, url]) => {
-        next[id] = url;
-        if (url.startsWith('blob:')) hasRealUploadedBlob = true;
+    const ownedUrls: string[] = [];
+    setImagePreviews({});
+    setFailedPreviews(new Set());
+    for (const image of sceneImages) {
+      void imagesApi.getPreviewUrl(image).then((url) => {
+        if (cancelled) {
+          if (url.startsWith('blob:')) URL.revokeObjectURL(url);
+          return;
+        }
+        if (url.startsWith('blob:')) {
+          ownedUrls.push(url);
+          if (!archiveImageView) setShowOrtho(true);
+        }
+        setImagePreviews((previous) => ({ ...previous, [image.id]: url }));
+      }, () => {
+        if (!cancelled) setFailedPreviews((previous) => new Set(previous).add(image.id));
       });
-      setImagePreviews(next);
-      if (hasRealUploadedBlob) {
-        setShowOrtho(true);
-      }
-    });
+    }
     return () => {
       cancelled = true;
+      ownedUrls.forEach((url) => URL.revokeObjectURL(url));
     };
-  }, [imagesQuery.data]);
+  }, [archiveImageView, sceneImages]);
+
+  useEffect(() => {
+    if (!archiveImageView) return;
+    setSelectedId(null);
+    setShortcutParcel(null);
+    setHoveredFeature(null);
+    setCursorLngLat(null);
+    setStatsScope('task');
+  }, [activeImageId, archiveImageView]);
 
   const versionItems = useMemo(() => versionsQuery.data?.items ?? [], [versionsQuery.data]);
   const surveyorEditVersions = useMemo(
@@ -309,6 +387,7 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
       const { blob, filename } = await exportApi.downloadVector(task.id, {
         format,
         crs: 'EPSG:4326',
+        image_id: activeImageId,
       });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
@@ -348,9 +427,9 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
 
   const lowConfidenceFeatures = useMemo(
     () =>
-      allFeatures.filter(
-        (f) => f.properties.confidence !== null && f.properties.confidence < 0.5,
-      ),
+      allFeatures
+        .filter((f) => f.properties.confidence !== null && f.properties.confidence < 0.5)
+        .sort((a, b) => a.properties.class_id - b.properties.class_id),
     [allFeatures],
   );
 
@@ -364,18 +443,12 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
     [allFeatures, selectedId],
   );
 
-  const totalQcTargetCount = lowConfidenceFeatures.length + manualEditedFeatures.length;
-  const checkedQcCount = useMemo(() => {
-    const targetIds = new Set([
-      ...lowConfidenceFeatures.map((f) => f.id),
-      ...manualEditedFeatures.map((f) => f.id),
-    ]);
-    let n = 0;
-    checkedParcelIds.forEach((id) => {
-      if (targetIds.has(id)) n += 1;
-    });
-    return n;
-  }, [lowConfidenceFeatures, manualEditedFeatures, checkedParcelIds]);
+  // 按目录顺序定位，重复出现在人工修正清单的图斑仍只核查一次。
+  const qcTargets = useMemo(() => Array.from(new Map(
+    [...lowConfidenceFeatures, ...manualEditedFeatures].map((feature) => [feature.id, feature]),
+  ).values()), [lowConfidenceFeatures, manualEditedFeatures]);
+  const shortcutQueue = qcTargets.length > 0 ? qcTargets : filteredFeatures;
+  const checkedQcCount = qcTargets.filter((feature) => checkedParcelIds.has(feature.id)).length;
 
   const reviewMutation = useMutation({
     mutationFn: (vars: { action: 'approve' | 'reject'; comment: string | null }) =>
@@ -384,10 +457,8 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
       setConfirmApproveOpen(false);
       setReviewComment('');
       setCommentError(null);
-      queryClient.invalidateQueries({ queryKey: ['task', taskId] });
-      queryClient.invalidateQueries({ queryKey: ['task-versions', taskId] });
+      invalidateTaskWorkspace(queryClient, taskId);
       queryClient.invalidateQueries({ queryKey: ['reviews'] });
-      queryClient.invalidateQueries({ queryKey: ['tasks'] });
 
       if (vars.action === 'approve') {
         pushToast('success', '审核已通过并锁定归档', '任务状态已更新为“已完成”');
@@ -400,6 +471,42 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
         pushToast('error', `审核提交失败（${err.code}）`, err.message);
       } else {
         pushToast('error', '审核提交失败，请重试');
+      }
+    },
+  });
+
+  // 键盘 1–7 改类目：沿用编辑器同一条 polygonsApi.update 写入路径（审核员改类由后端 getForEdit 放行）。
+  const classMutation = useMutation({
+    mutationFn: (vars: {
+      feature: PolygonFeature;
+      classId: ClassId;
+      fromLabel: string;
+      toLabel: string;
+    }) =>
+      polygonsApi
+        .update(vars.feature.id, {
+          base_version: polygonBaseVersionRef.current ?? task?.current_version ?? 1,
+          class_id: vars.classId,
+          reason: `审核改类：${vars.fromLabel} → ${vars.toLabel}`,
+        })
+        .then((res) => ({ res, vars })),
+    onSuccess: ({ res, vars }) => {
+      polygonBaseVersionRef.current = res.version;
+      invalidateTaskWorkspace(queryClient, taskId);
+      showShortcutHint(`已改类 · ${vars.fromLabel} → ${vars.toLabel}（v${res.version}）`);
+      pushToast(
+        'success',
+        `已改为${vars.toLabel}（v${res.version}）`,
+        `${vars.feature.id} · 类别修正已写入版本记录`,
+      );
+    },
+    onError: (err) => {
+      polygonBaseVersionRef.current = null;
+      invalidateTaskWorkspace(queryClient, taskId);
+      if (err instanceof ApiError) {
+        pushToast('error', `改类失败（${err.code}）`, err.message);
+      } else {
+        pushToast('error', '改类失败，请重试');
       }
     },
   });
@@ -474,9 +581,155 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
     mapCmdRef.current?.focusPolygon(feature);
   };
 
+  /* ------------------------------------------------------------------ */
+  /* 键盘流：j/k 移动 · a 通过 · r 驳回 · f 问题面板 · 1–7 改类 · ? 说明    */
+  /* ------------------------------------------------------------------ */
+
+  const stepShortcutSelection = (delta: 1 | -1) => {
+    if (shortcutQueue.length === 0) {
+      showShortcutHint('当前没有可定位的待审图斑');
+      return;
+    }
+    const currentIndex = shortcutQueue.findIndex((f) => f.id === selectedId);
+    const nextIndex =
+      currentIndex < 0 ? (delta === 1 ? 0 : shortcutQueue.length - 1) : currentIndex + delta;
+    if (nextIndex < 0 || nextIndex >= shortcutQueue.length) {
+      showShortcutHint(delta === 1 ? '已经是最后一条 · j 不循环' : '已经是第一条 · k 不循环');
+      return;
+    }
+    const feature = shortcutQueue[nextIndex];
+    // 与点击左侧清单项完全一致：选中 + 展开裁决栏 + 地图定位
+    inspectPolygon(feature);
+    showShortcutHint(
+      `${delta === 1 ? '下一条' : '上一条'} · ${LAND_COVER_MAP[feature.properties.class_id].label} ${feature.id}（${nextIndex + 1}/${shortcutQueue.length}）`,
+    );
+    if (feature.properties.confidence !== null && feature.properties.confidence < 0.5) {
+      setShortcutParcel(feature);
+      return;
+    }
+    setShortcutParcel(null);
+    window.requestAnimationFrame(() => {
+      document
+        .querySelector<HTMLElement>(`[data-review-parcel="${CSS.escape(feature.id)}"]`)
+        ?.scrollIntoView({ block: 'nearest' });
+    });
+  };
+
+  const focusIssuesPanel = () => {
+    setRightOpen(true);
+    setRightTab('issues');
+    showShortcutHint('已聚焦审核问题面板');
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        const panel = document.querySelector<HTMLElement>('[data-review-issues-panel]');
+        if (!panel) return;
+        const firstIssue = panel.querySelector<HTMLElement>('[data-review-issue]');
+        const target = firstIssue ?? panel;
+        target.scrollIntoView({ block: 'nearest' });
+        target.focus({ preventScroll: true });
+      });
+    });
+  };
+
+  const shortcutApprove = () => {
+    if (!reviewAllowed || isDeliverableMode) {
+      showShortcutHint('当前任务不可审核 · 已忽略 a');
+      return;
+    }
+    if (reviewMutation.isPending) return;
+    setRightOpen(true);
+    setRightTab('verdict');
+    if (!confirmApproveOpen) {
+      // 现有「通过并归档」按钮也要先走一步确认，快捷键不绕过它
+      setConfirmApproveOpen(true);
+      showShortcutHint('已展开通过确认 · 再按 a 确认归档');
+      return;
+    }
+    handleApproveConfirm();
+    showShortcutHint('已提交通过 · 归档中');
+  };
+
+  const shortcutReject = () => {
+    if (!reviewAllowed || isDeliverableMode) {
+      showShortcutHint('当前任务不可审核 · 已忽略 r');
+      return;
+    }
+    if (reviewMutation.isPending) return;
+    setRightOpen(true);
+    setRightTab('verdict');
+    if (!reviewComment.trim()) {
+      setCommentError('驳回修改时必须填写具体的整改意见或引用问题地块');
+      showShortcutHint('驳回需先填写审核意见 · 已定位到意见框');
+      window.requestAnimationFrame(() => {
+        window.requestAnimationFrame(() => {
+          const textarea = document.getElementById('inline-review-comment');
+          if (textarea instanceof HTMLTextAreaElement) {
+            textarea.focus();
+            textarea.scrollIntoView({ block: 'center' });
+          }
+        });
+      });
+      return;
+    }
+    handleRejectClick();
+    showShortcutHint('已驳回 · 已提交调查员修改');
+  };
+
+  const applyClassShortcut = (classId: ClassId) => {
+    if (!selectedFeature) {
+      showShortcutHint('未选中图斑 · 1–7 已忽略');
+      return;
+    }
+    if (isDeliverableMode || task?.status !== 'reviewing' || classMutation.isPending) {
+      showShortcutHint('当前任务不可编辑图斑 · 已忽略');
+      return;
+    }
+    const before = LAND_COVER_MAP[selectedFeature.properties.class_id];
+    const after = LAND_COVER_MAP[classId];
+    if (before.class_id === classId) {
+      showShortcutHint(`已是${after.label} · 未改动`);
+      return;
+    }
+    classMutation.mutate({
+      feature: selectedFeature,
+      classId,
+      fromLabel: before.label,
+      toLabel: after.label,
+    });
+  };
+
+  useKeyboardShortcuts(
+    [
+      { key: 'j', handler: () => stepShortcutSelection(1) },
+      { key: 'k', handler: () => stepShortcutSelection(-1) },
+      { key: 'a', handler: shortcutApprove },
+      { key: 'r', handler: shortcutReject },
+      { key: 'f', handler: focusIssuesPanel },
+      ...ALL_CLASS_IDS.map((classId) => ({
+        key: String(classId),
+        handler: () => applyClassShortcut(classId),
+      })),
+      { key: '?', handler: () => setShortcutsOpen(true) },
+    ],
+    { enabled: !shortcutsOpen },
+  );
+
+  // 说明面板打开时再用 ? 关闭（Esc 由 Modal 自己处理）
+  useEffect(() => {
+    if (!shortcutsOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === '?' && !event.metaKey && !event.ctrlKey && !event.isComposing) {
+        event.preventDefault();
+        closeShortcuts();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [shortcutsOpen, closeShortcuts]);
+
   if (taskQuery.isLoading) {
     return (
-      <div className="h-screen w-screen flex items-center justify-center bg-[#F4F6F8] text-sm text-[#475569]">
+      <div className="h-screen w-screen flex items-center justify-center bg-subtle text-sm text-ink-2">
         正在加载审核测区影像与质检数据...
       </div>
     );
@@ -484,15 +737,15 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
 
   if (taskQuery.isError || !task) {
     return (
-      <div className="h-screen w-screen flex items-center justify-center bg-[#F4F6F8] p-6">
-        <div className="bg-white border border-[#DCE2E9] rounded-md p-6 max-w-md w-full">
-          <div className="text-base font-semibold text-[#111827]">无法打开审核工作台</div>
-          <p className="text-xs text-[#64748B] mt-2 leading-relaxed">
+      <div className="h-screen w-screen flex items-center justify-center bg-subtle p-6">
+        <div className="bg-surface border border-line rounded-md p-6 max-w-md w-full">
+          <div className="text-base font-semibold text-ink">无法打开审核工作台</div>
+          <p className="text-xs text-ink-3 mt-2 leading-relaxed">
             {(taskQuery.error as Error)?.message ?? '任务不存在或无权查阅'}
           </p>
           <Link
             to="/reviews"
-            className="mt-4 inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-white bg-[#1B4965] rounded"
+            className="mt-4 inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-on-accent bg-accent rounded"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
             <span>返回审核工作台</span>
@@ -503,12 +756,12 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
   }
 
   const statusMeta = TASK_STATUS_META[task.status];
-  const mapBBox = task.bbox ?? DEFAULT_FALLBACK_BBOX;
+  const mapBBox = activeImage?.bbox ?? task.bbox ?? DEFAULT_FALLBACK_BBOX;
 
   return (
-    <div className="h-screen w-screen overflow-hidden flex flex-col bg-[#F7F8FA]">
+    <div className="h-screen w-screen overflow-hidden flex flex-col bg-subtle">
       {/* Dedicated Reviewer Top Rail (48px — Zero Editing Clutter) */}
-      <header className="h-12 bg-white border-b border-[#E4E7EC] px-3 lg:px-4 flex items-center justify-between gap-3 shrink-0 z-30">
+      <header className="h-12 bg-surface border-b border-line px-3 lg:px-4 flex items-center justify-between gap-3 shrink-0 z-30">
         <div className="flex items-center gap-2.5 min-w-0">
           <Link
             to={isDeliverableMode ? '/archive' : '/reviews'}
@@ -520,7 +773,7 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
 
           <Link
             to={isDeliverableMode ? '/archive' : '/reviews'}
-            className="inline-flex items-center gap-1 px-2 h-7 text-xs font-medium text-[#52525B] hover:text-[#18181B] hover:bg-[#F4F5F7] rounded transition-colors whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-1 px-2 h-7 text-xs font-medium text-ink-2 hover:text-ink hover:bg-raised rounded transition-colors whitespace-nowrap shrink-0"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">
@@ -528,21 +781,21 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
             </span>
           </Link>
 
-          <span className="h-4 w-px bg-[#E4E7EC] shrink-0" aria-hidden="true" />
+          <span className="h-4 w-px bg-line shrink-0" aria-hidden="true" />
 
-          <h1 className="text-[13.5px] font-semibold text-[#18181B] truncate max-w-[200px] md:max-w-[320px] lg:max-w-[440px]">
+          <h1 className="text-[13.5px] font-semibold text-ink truncate max-w-[200px] md:max-w-[320px] lg:max-w-[440px]">
             {task.name}
           </h1>
 
-          <span className="font-mono-tabular text-xs font-semibold text-[#18181B] whitespace-nowrap shrink-0">
+          <span className="font-mono-tabular text-xs font-semibold text-ink whitespace-nowrap shrink-0">
             v{task.current_version}
           </span>
 
-          <span className="text-[#D4D4D8] shrink-0" aria-hidden="true">
+          <span className="text-ink-3 shrink-0" aria-hidden="true">
             ·
           </span>
 
-          <span className="text-xs font-medium text-[#52525B] whitespace-nowrap shrink-0">
+          <span className="text-xs font-medium text-ink-2 whitespace-nowrap shrink-0">
             {isDeliverableMode
               ? task.status === 'done'
                 ? '终审归档成品'
@@ -554,29 +807,40 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                   : t('bucket_unreviewed')}
           </span>
 
-          <span className="hidden xl:inline text-[11px] text-[#71717A] whitespace-nowrap shrink-0">
+          <span className="hidden xl:inline text-[11px] text-ink-3 whitespace-nowrap shrink-0">
             {task.assignee ?? task.owner.username}
           </span>
         </div>
 
         {/* Right: Theme/Lang + Unreviewed Queue Stepper (Reviewer only) + Blink Compare + Overflow */}
         <div className="flex items-center gap-2 shrink-0">
+          <Button
+            variant="ghost"
+            size="xs"
+            onClick={() => setShortcutsOpen(true)}
+            icon={<Keyboard className="h-3.5 w-3.5" aria-hidden="true" />}
+            title="键盘快捷键（?）"
+            aria-haspopup="dialog"
+            aria-keyshortcuts="?"
+          >
+            快捷键
+          </Button>
           <ThemeLangControls compact />
 
           {!isDeliverableMode && unreviewedQueue.length > 0 && (
-            <div className="hidden md:flex items-center h-7 border border-[#D0D5DD] rounded bg-white overflow-hidden text-xs">
-              <span className="px-2.5 text-[11.5px] text-[#52525B] font-mono-tabular whitespace-nowrap">
+            <div className="hidden md:flex items-center h-7 border border-line-strong rounded bg-surface overflow-hidden text-xs">
+              <span className="px-2.5 text-[11.5px] text-ink-2 font-mono-tabular whitespace-nowrap">
                 {currentQueueIndex >= 0
                   ? `${currentQueueIndex + 1}/${unreviewedQueue.length}`
                   : `${unreviewedQueue.length}`}
               </span>
               {nextUnreviewedTask && (
                 <>
-                  <span className="w-px h-3.5 bg-[#E4E7EC]" aria-hidden="true" />
+                  <span className="w-px h-3.5 bg-line" aria-hidden="true" />
                   <button
                     type="button"
                     onClick={() => navigate(`/reviews/${nextUnreviewedTask.id}`)}
-                    className="h-full px-2.5 text-[#1B4965] hover:bg-[#F7F8FA] font-medium whitespace-nowrap cursor-pointer"
+                    className="h-full px-2.5 text-accent-ink hover:bg-raised font-medium whitespace-nowrap cursor-pointer"
                   >
                     Next →
                   </button>
@@ -592,8 +856,8 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
             onPointerLeave={() => setBlinkHideVectors(false)}
             className={`h-7 px-2.5 text-xs font-medium border rounded inline-flex items-center gap-1.5 transition-colors whitespace-nowrap select-none cursor-pointer ${
               blinkHideVectors
-                ? 'bg-[#1B4965] text-white border-[#1B4965]'
-                : 'bg-white text-[#3F3F46] border-[#D0D5DD] hover:bg-[#F7F8FA]'
+                ? 'bg-accent text-on-accent border-accent'
+                : 'bg-surface text-ink-2 border-line-strong hover:bg-raised'
             }`}
             title={t('hold_compare')}
           >
@@ -605,17 +869,17 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
             <button
               type="button"
               onClick={() => setMenuOpen((v) => !v)}
-              className="h-7 w-7 inline-flex items-center justify-center text-[#52525B] hover:text-[#18181B] hover:bg-[#F4F5F7] border border-[#E4E7EC] rounded cursor-pointer"
+              className="h-7 w-7 inline-flex items-center justify-center text-ink-2 hover:text-ink hover:bg-raised border border-line rounded cursor-pointer"
               title="更多"
               aria-label="更多"
             >
               <MoreHorizontal className="w-4 h-4" />
             </button>
             {menuOpen && (
-              <div className="absolute right-0 mt-1.5 w-48 bg-white border border-[#E4E7EC] rounded shadow-lg py-1 z-[1100] text-xs">
+              <div className="absolute right-0 mt-1.5 w-48 bg-surface border border-line rounded shadow-lg py-1 z-[1100] text-xs">
                 {user && (
-                  <div className="px-3 py-2 border-b border-[#F1F3F5] text-[#71717A]">
-                    审核员：<span className="text-[#18181B] font-medium">{user.display_name ?? user.username}</span>
+                  <div className="px-3 py-2 border-b border-line text-ink-3">
+                    审核员：<span className="text-ink font-medium">{user.display_name ?? user.username}</span>
                   </div>
                 )}
                 <button
@@ -626,7 +890,7 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                     queryClient.clear();
                     navigate('/login', { replace: true });
                   }}
-                  className="w-full text-left px-3 py-2 text-[#3F3F46] hover:bg-[#F7F8FA] flex items-center gap-2 cursor-pointer"
+                  className="w-full text-left px-3 py-2 text-ink-2 hover:bg-raised flex items-center gap-2 cursor-pointer"
                 >
                   <LogOut className="w-3.5 h-3.5" />
                   <span>退出并返回登录页</span>
@@ -637,126 +901,136 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
         </div>
       </header>
 
+      {archiveImageView && (
+        <div className="flex min-h-9 shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-line bg-surface px-3 py-1.5 text-xs lg:px-4">
+          {images.length > 1 ? (
+            <>
+              <label htmlFor="archive-source-image" className="shrink-0 font-semibold text-ink">
+                {lang === 'en' ? 'Current image' : '当前影像'}
+              </label>
+              <select
+                id="archive-source-image"
+                className="min-w-0 max-w-[68vw] rounded border border-line bg-surface px-2 py-1 text-ink"
+                value={activeImageId ?? 'all'}
+                onChange={(event) => {
+                  const next = new URLSearchParams(search);
+                  next.set('imageId', event.target.value);
+                  setSearch(next, { replace: true });
+                }}
+              >
+                {images.map((image) => <option key={image.id} value={image.id}>{image.filename}</option>)}
+                <option value="all">{lang === 'en' ? 'All images (survey overview)' : '全部影像（测区总览）'}</option>
+              </select>
+              <span className="shrink-0 font-mono-tabular text-ink-3">
+                {activeImage ? `${images.indexOf(activeImage) + 1} / ${images.length}` : `${images.length} ${lang === 'en' ? 'images' : '张'}`}
+              </span>
+            </>
+          ) : activeImage ? (
+            <span className="min-w-0 truncate text-ink-2" title={activeImage.filename}>
+              <span className="mr-2 font-semibold text-ink">{lang === 'en' ? 'Current image' : '当前影像'}</span>
+              {activeImage.filename}
+            </span>
+          ) : imagesQuery.isError ? (
+            <span role="alert" className="text-danger">
+              {lang === 'en' ? 'Unable to load the image list.' : '影像清单加载失败。'}{' '}
+              <button type="button" className="underline" onClick={() => void imagesQuery.refetch()}>{lang === 'en' ? 'Retry' : '重试'}</button>
+            </span>
+          ) : (
+            <span role="status" className="text-ink-3">
+              {imagesQuery.isPending
+                ? (lang === 'en' ? 'Loading imagery…' : '正在读取归档影像…')
+                : (lang === 'en' ? 'This archive has no aerial imagery.' : '该成果暂无航拍影像')}
+            </span>
+          )}
+          {showOrtho && failedPreviews.size > 0 && <span role="alert" className="text-danger">
+            {lang === 'en' ? 'An aerial preview could not be loaded.' : '部分航拍影像预览加载失败'}
+          </span>}
+          {polygonsQuery.isError && <span role="alert" className="text-danger">{polygonsQuery.error.message}</span>}
+        </div>
+      )}
+
       {/* Main 3-Column Audit Workbench */}
       <div className="flex-1 flex min-h-0 relative">
         {/* LEFT PANEL: QC Inspection Focus Queue + Layer Controls */}
         <aside
           className={`${
             leftOpen ? 'w-[272px]' : 'w-0'
-          } transition-[width] duration-150 bg-white border-r border-[#DCE2E9] flex flex-col overflow-hidden shrink-0 z-20`}
+          } transition-[width] duration-150 bg-surface border-r border-line flex flex-col overflow-hidden shrink-0 z-20`}
         >
           <div className="w-[272px] h-full flex flex-col">
-            <div className="px-3.5 py-2.5 border-b border-[#EDF1F5] flex items-center justify-between shrink-0">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-[#111827]">
-                <Layers className="w-3.5 h-3.5 text-[#1B4965]" />
+            <div className="px-3.5 py-2.5 border-b border-line flex items-center justify-between shrink-0">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-ink">
+                <Layers className="w-3.5 h-3.5 text-accent-ink" />
                 <span>{t('qc_panel')}</span>
               </div>
               <button
                 type="button"
                 onClick={() => setLeftOpen(false)}
-                className="p-1 text-[#64748B] hover:text-[#111827] cursor-pointer"
+                className="p-1 text-ink-3 hover:text-ink cursor-pointer"
                 title="折叠左侧栏"
               >
                 <ChevronLeft className="w-3.5 h-3.5" />
               </button>
             </div>
 
-            <div className="flex-1 overflow-y-auto gis-scroll divide-y divide-[#EDF1F5] text-xs">
+            <div className="flex-1 overflow-y-auto gis-scroll divide-y divide-line text-xs">
               {/* Section 1: Priority QC Parcel Queue (Low-confidence + Manual edits) */}
               <section className="p-3.5 space-y-3">
                 <div className="flex items-center justify-between">
-                  <span className="text-[11px] font-semibold text-[#18181B]">
+                  <span className="text-[11px] font-semibold text-ink">
                     重点抽查清单
                   </span>
-                  <span className="font-mono-tabular text-[11px] text-[#1B4965]">
-                    已核 {checkedQcCount}/{totalQcTargetCount}
+                  <span className="font-mono-tabular text-[11px] text-accent-ink">
+                    已核 {checkedQcCount}/{qcTargets.length}
                   </span>
                 </div>
 
                 {/* Low confidence list */}
                 <div className="space-y-1.5">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <label className="inline-flex items-center gap-1.5 text-rose-700 font-medium cursor-pointer">
+                  <div className="text-[11px]">
+                    <label className="inline-flex items-center gap-1.5 text-danger font-medium cursor-pointer">
                       <input
                         type="checkbox"
                         checked={highlightLowConfidence}
                         onChange={(e) => setHighlightLowConfidence(e.target.checked)}
-                        className="accent-rose-600"
+                        className="accent-danger"
                       />
                       <span>低置信度 (&lt;50%)</span>
                     </label>
-                    <span className="font-mono-tabular text-rose-700">
-                      {lowConfidenceFeatures.length} 处
-                    </span>
                   </div>
 
-                  {lowConfidenceFeatures.length === 0 ? (
-                    <div className="text-[11px] text-[#71717A] py-1">无低置信度待复核地块</div>
-                  ) : (
-                    lowConfidenceFeatures.map((lf) => {
-                      const cls = LAND_COVER_MAP[lf.properties.class_id];
-                      const done = checkedParcelIds.has(lf.id);
-                      return (
-                        <div
-                          key={lf.id}
-                          className={`px-2 py-1.5 rounded border flex items-center gap-2 transition-colors ${
-                            selectedId === lf.id
-                              ? 'border-rose-400 bg-rose-50'
-                              : 'border-[#EDF1F5] bg-[#FAFAFB] hover:border-rose-300'
-                          }`}
-                        >
-                          <input
-                            type="checkbox"
-                            checked={done}
-                            onChange={() => toggleParcelChecked(lf.id)}
-                            className="accent-[#1B4965] shrink-0 cursor-pointer"
-                            title="标记已核查"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => inspectPolygon(lf)}
-                            className="flex-1 min-w-0 text-left flex items-center justify-between gap-1.5 cursor-pointer"
-                          >
-                            <span
-                              className={`flex items-center gap-1.5 truncate ${
-                                done ? 'line-through text-[#94A3B8]' : 'text-[#18181B]'
-                              }`}
-                            >
-                              <Crosshair className="w-3 h-3 text-rose-600 shrink-0" />
-                              <span>{cls.label}</span>
-                              <span className="font-mono-tabular text-[10.5px] text-[#71717A] truncate">
-                                {lf.id}
-                              </span>
-                            </span>
-                            <span className="font-mono-tabular text-[11px] text-rose-700 font-medium shrink-0">
-                              {((lf.properties.confidence ?? 0) * 100).toFixed(0)}%
-                            </span>
-                          </button>
-                        </div>
-                      );
-                    })
-                  )}
+                  <LowConfidenceDirectory
+                    key={taskId}
+                    features={lowConfidenceFeatures}
+                    selectedId={selectedId}
+                    onFocusFeature={inspectPolygon}
+                    checks={{ checkedIds: checkedParcelIds, onToggle: toggleParcelChecked }}
+                    reveal={shortcutParcel ? {
+                      feature: shortcutParcel,
+                      onVisible: (id) => setShortcutParcel((current) => current?.id === id ? null : current),
+                    } : undefined}
+                  />
                 </div>
 
                 {/* Surveyor manual edits list */}
                 <div className="space-y-1.5 pt-1">
                   <div className="flex items-center justify-between text-[11px]">
-                    <label className="inline-flex items-center gap-1.5 text-[#18181B] font-medium cursor-pointer">
+                    <label className="inline-flex items-center gap-1.5 text-ink font-medium cursor-pointer">
                       <input
                         type="checkbox"
                         checked={onlyManual}
                         onChange={(e) => setOnlyManual(e.target.checked)}
-                        className="accent-[#1B4965]"
+                        className="accent-accent"
                       />
                       <span>调查员人工修正</span>
                     </label>
-                    <span className="font-mono-tabular text-[#52525B]">
+                    <span className="font-mono-tabular text-ink-2">
                       {manualEditedFeatures.length} 处
                     </span>
                   </div>
 
                   {manualEditedFeatures.length === 0 ? (
-                    <div className="text-[11px] text-[#71717A] py-1">本版本暂无人工修改记录</div>
+                    <div className="text-[11px] text-ink-3 py-1">本版本暂无人工修改记录</div>
                   ) : (
                     manualEditedFeatures.map((mf) => {
                       const cls = LAND_COVER_MAP[mf.properties.class_id];
@@ -764,17 +1038,18 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                       return (
                         <div
                           key={mf.id}
+                          data-review-parcel={mf.id}
                           className={`px-2 py-1.5 rounded border flex items-start gap-2 transition-colors ${
                             selectedId === mf.id
-                              ? 'border-[#1B4965] bg-[#1B4965]/6'
-                              : 'border-[#EDF1F5] bg-[#FAFAFB] hover:border-[#CBD5E1]'
+                              ? 'border-accent bg-accent/6'
+                              : 'border-line bg-subtle hover:border-line-strong'
                           }`}
                         >
                           <input
                             type="checkbox"
                             checked={done}
                             onChange={() => toggleParcelChecked(mf.id)}
-                            className="accent-[#1B4965] mt-0.5 shrink-0 cursor-pointer"
+                            className="accent-accent mt-0.5 shrink-0 cursor-pointer"
                             title="标记已核查"
                           />
                           <button
@@ -785,17 +1060,17 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                             <div className="flex items-center justify-between gap-1.5">
                               <span
                                 className={`font-medium truncate ${
-                                  done ? 'line-through text-[#94A3B8]' : 'text-[#18181B]'
+                                  done ? 'line-through text-ink-3' : 'text-ink'
                                 }`}
                               >
                                 {cls.label} · {mf.id}
                               </span>
-                              <span className="font-mono-tabular text-[10.5px] text-[#71717A] shrink-0">
+                              <span className="font-mono-tabular text-[10.5px] text-ink-3 shrink-0">
                                 v{mf.properties.updated_in_version}
                               </span>
                             </div>
                             {mf.properties.reason && (
-                              <div className="text-[10.5px] text-[#52525B] truncate mt-0.5">
+                              <div className="text-[10.5px] text-ink-2 truncate mt-0.5">
                                 {mf.properties.reason}
                               </div>
                             )}
@@ -812,7 +1087,7 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                 <div>
                   <label
                     htmlFor="review-basemap-select"
-                    className="block text-[11px] font-medium text-[#64748B] mb-1"
+                    className="block text-[11px] font-medium text-ink-3 mb-1"
                   >
                     参考底图
                   </label>
@@ -820,7 +1095,7 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                     id="review-basemap-select"
                     value={basemap}
                     onChange={(e) => setBasemap(e.target.value as BasemapId)}
-                    className="w-full h-8 px-2.5 text-xs leading-normal bg-[#F8FAFC] border border-[#CBD5E1] rounded focus:outline-none focus:border-[#1B4965] cursor-pointer"
+                    className="w-full h-8 px-2.5 text-xs leading-normal bg-subtle border border-line-strong rounded focus:outline-none focus:border-accent cursor-pointer"
                   >
                     {BASEMAP_OPTIONS.map((b) => (
                       <option key={b.id} value={b.id}>
@@ -832,16 +1107,16 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
 
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
-                    <label className="inline-flex items-center gap-1.5 font-medium text-[#111827] cursor-pointer">
+                    <label className="inline-flex items-center gap-1.5 font-medium text-ink cursor-pointer">
                       <input
                         type="checkbox"
                         checked={showOrtho}
                         onChange={(e) => setShowOrtho(e.target.checked)}
-                        className="accent-[#1B4965]"
+                        className="accent-accent"
                       />
                       <span>航拍正射影像</span>
                     </label>
-                    <span className="font-mono-tabular text-[11px] text-[#64748B]">
+                    <span className="font-mono-tabular text-[11px] text-ink-3">
                       {Math.round(orthoOpacity * 100)}%
                     </span>
                   </div>
@@ -858,8 +1133,8 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
 
                 <div className="space-y-2">
                   <div className="flex items-center justify-between">
-                    <span className="text-[#334155]">分类矢量填充透明度</span>
-                    <span className="font-mono-tabular text-[11px] text-[#64748B]">
+                    <span className="text-ink-2">分类矢量填充透明度</span>
+                    <span className="font-mono-tabular text-[11px] text-ink-3">
                       {Math.round(vectorOpacity * 100)}%
                     </span>
                   </div>
@@ -877,19 +1152,19 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
               {/* Section 3: 7 Land Cover Layers */}
               <section className="p-3.5">
                 <div className="flex items-center justify-between mb-2">
-                  <span className="text-[11px] font-medium text-[#64748B]">7 类地表覆盖图层</span>
+                  <span className="text-[11px] font-medium text-ink-3">7 类地表覆盖图层</span>
                   <div className="flex items-center gap-2 text-[11px]">
                     <button
                       type="button"
                       onClick={() => setVisibleClasses(new Set(ALL_CLASS_IDS))}
-                      className="text-[#1B4965] hover:underline cursor-pointer"
+                      className="text-accent-ink hover:underline cursor-pointer"
                     >
                       全显
                     </button>
                     <button
                       type="button"
                       onClick={() => setVisibleClasses(new Set())}
-                      className="text-[#64748B] hover:text-[#111827] cursor-pointer"
+                      className="text-ink-3 hover:text-ink cursor-pointer"
                     >
                       全隐
                     </button>
@@ -904,7 +1179,7 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                       <div
                         key={cls.class_id}
                         className={`flex items-center justify-between px-2 py-1.5 rounded transition-colors ${
-                          visible ? 'hover:bg-[#F8FAFC]' : 'opacity-50 hover:bg-[#F8FAFC]'
+                          visible ? 'hover:bg-raised' : 'opacity-50 hover:bg-raised'
                         }`}
                       >
                         <button
@@ -913,24 +1188,24 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                           className="flex items-center gap-2 flex-1 min-w-0 text-left cursor-pointer"
                         >
                           {visible ? (
-                            <Eye className="w-3.5 h-3.5 text-[#475569] shrink-0" />
+                            <Eye className="w-3.5 h-3.5 text-ink-2 shrink-0" />
                           ) : (
-                            <EyeOff className="w-3.5 h-3.5 text-[#94A3B8] shrink-0" />
+                            <EyeOff className="w-3.5 h-3.5 text-ink-3 shrink-0" />
                           )}
                           <span
                             className="w-3 h-3 rounded-[2px] shrink-0 border"
                             style={{ backgroundColor: cls.color, borderColor: cls.borderColor }}
                           />
-                          <span className="text-[#111827] truncate">{cls.label}</span>
+                          <span className="text-ink truncate">{cls.label}</span>
                         </button>
                         <div className="flex items-center gap-2 shrink-0">
-                          <span className="font-mono-tabular text-[11px] text-[#475569] w-5 text-right">
+                          <span className="font-mono-tabular text-[11px] text-ink-2 w-5 text-right">
                             {count}
                           </span>
                           <button
                             type="button"
                             onClick={() => soloClass(cls.class_id)}
-                            className="text-[10.5px] text-[#64748B] hover:text-[#1B4965] px-1 cursor-pointer"
+                            className="text-[10.5px] text-ink-3 hover:text-accent-ink px-1 cursor-pointer"
                           >
                             仅看
                           </button>
@@ -946,11 +1221,20 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
 
         {/* CENTER READ-ONLY INSPECTION MAP VIEWPORT */}
         <div className="flex-1 relative min-w-0 h-full">
+          {shortcutHint && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="pointer-events-none absolute left-1/2 top-3 z-[700] max-w-[calc(100%_-_1.5rem)] -translate-x-1/2 truncate rounded-[var(--gis-radius-pill)] border border-[var(--gis-border)] bg-[var(--gis-surface)] px-3 py-1 text-[11.5px] font-medium text-[var(--gis-ink)] shadow-[var(--gis-shadow-md)]"
+            >
+              {shortcutHint}
+            </div>
+          )}
           {!leftOpen && (
             <button
               type="button"
               onClick={() => setLeftOpen(true)}
-              className="absolute top-3 left-3 z-[600] bg-white border border-[#DCE2E9] shadow-sm rounded p-2 text-[#334155] hover:text-[#111827] cursor-pointer"
+              className="absolute top-3 left-3 z-[600] bg-surface border border-line shadow-sm rounded p-2 text-ink-2 hover:text-ink cursor-pointer"
               title="展开质检栏"
             >
               <Layers className="w-4 h-4" />
@@ -960,7 +1244,7 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
             <button
               type="button"
               onClick={() => setRightOpen(true)}
-              className="absolute top-3 right-3 z-[600] bg-white border border-[#DCE2E9] shadow-sm rounded p-2 text-[#334155] hover:text-[#111827] cursor-pointer"
+              className="absolute top-3 right-3 z-[600] bg-surface border border-line shadow-sm rounded p-2 text-ink-2 hover:text-ink cursor-pointer"
               title="展开审核裁决栏"
             >
               <ChevronLeft className="w-4 h-4" />
@@ -971,12 +1255,12 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
           <div
             className={`absolute ${
               leftOpen ? 'top-3 left-3' : 'top-14 left-3'
-            } z-[600] bg-white border border-[#DCE2E9] rounded-md shadow-sm p-1 flex flex-col gap-0.5`}
+            } z-[600] bg-surface border border-line rounded-md shadow-sm p-1 flex flex-col gap-0.5`}
           >
             <button
               type="button"
               onClick={() => mapCmdRef.current?.zoomIn()}
-              className="w-9 h-8 rounded flex items-center justify-center text-[#334155] hover:bg-[#F1F5F9] cursor-pointer"
+              className="w-9 h-8 rounded flex items-center justify-center text-ink-2 hover:bg-raised cursor-pointer"
               title="放大"
             >
               <Plus className="w-4 h-4" />
@@ -984,26 +1268,27 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
             <button
               type="button"
               onClick={() => mapCmdRef.current?.zoomOut()}
-              className="w-9 h-8 rounded flex items-center justify-center text-[#334155] hover:bg-[#F1F5F9] cursor-pointer"
+              className="w-9 h-8 rounded flex items-center justify-center text-ink-2 hover:bg-raised cursor-pointer"
               title="缩小"
             >
               <Minus className="w-4 h-4" />
             </button>
-            <div className="h-px bg-[#EDF1F5] my-0.5" />
+            <div className="h-px bg-line my-0.5" />
             <button
               type="button"
               onClick={() => mapCmdRef.current?.fitTaskBounds()}
-              className="w-9 h-8 rounded flex items-center justify-center text-[#334155] hover:bg-[#F1F5F9] cursor-pointer"
-              title="缩放至测区全幅"
+              className="w-9 h-8 rounded flex items-center justify-center text-ink-2 hover:bg-raised cursor-pointer"
+              title={activeImage ? '缩放至当前影像' : '缩放至测区全幅'}
             >
               <Maximize2 className="w-3.5 h-3.5" />
             </button>
           </div>
 
-          {viewAllowed ? (
+          {viewAllowed ? imageScopeReady && (
             <GisMapCanvas
+              key={archiveImageView ? activeImageId ?? taskId : undefined}
               bbox={mapBBox}
-              images={imagesQuery.data?.items ?? []}
+              images={sceneImages}
               imagePreviews={imagePreviews}
               features={blinkHideVectors ? [] : filteredFeatures}
               selectedId={selectedId}
@@ -1033,15 +1318,15 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                 setMapZoom(z);
               }}
               onDrawComplete={() => {}}
-              onGeometryCommit={() => {}}
+              onGeometryDraft={() => {}}
               onEraseFeature={() => {}}
               onInvalidGeometry={() => {}}
               commandRef={mapCmdRef}
             />
           ) : (
-            <div className="w-full h-full flex items-center justify-center bg-[#E9EEF3] p-6">
-              <div className="bg-white border border-[#DCE2E9] rounded-md p-6 max-w-md text-center">
-                <div className="text-sm font-semibold text-[#111827]">
+            <div className="w-full h-full flex items-center justify-center bg-inset p-6">
+              <div className="bg-surface border border-line rounded-md p-6 max-w-md text-center">
+                <div className="text-sm font-semibold text-ink">
                   当前任务状态为“{statusMeta.label}”，暂不可审阅矢量成果
                 </div>
               </div>
@@ -1050,8 +1335,8 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
 
           {/* Hover Attribute Card */}
           {hoveredFeature && (
-            <div className="absolute bottom-11 right-3 z-[650] pointer-events-none w-[284px] bg-white/96 border border-[#CBD5E1] shadow-md rounded-md p-3 text-xs">
-              <div className="flex items-center justify-between gap-2 pb-2 border-b border-[#EDF1F5]">
+            <div className="absolute bottom-11 right-3 z-[650] pointer-events-none w-[284px] bg-surface/96 border border-line-strong shadow-md rounded-md p-3 text-xs">
+              <div className="flex items-center justify-between gap-2 pb-2 border-b border-line">
                 <div className="flex items-center gap-2 min-w-0">
                   <span
                     className="w-3 h-3 rounded-[2px] shrink-0 border"
@@ -1060,33 +1345,33 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                       borderColor: LAND_COVER_MAP[hoveredFeature.properties.class_id].borderColor,
                     }}
                   />
-                  <span className="font-semibold text-[#111827] truncate">
+                  <span className="font-semibold text-ink truncate">
                     {LAND_COVER_MAP[hoveredFeature.properties.class_id].label}
                   </span>
-                  <span className="font-mono-tabular text-[10.5px] text-[#64748B]">
+                  <span className="font-mono-tabular text-[10.5px] text-ink-3">
                     {hoveredFeature.id}
                   </span>
                 </div>
-                <span className="text-[11px] text-[#475569] shrink-0">
+                <span className="text-[11px] text-ink-2 shrink-0">
                   {hoveredFeature.properties.source === 'ai' ? 'AI 推理' : '人工修正'}
                 </span>
               </div>
               <dl className="mt-2 space-y-1.5 text-[11.5px]">
                 <div className="flex justify-between gap-2">
-                  <dt className="text-[#64748B] shrink-0">面积{USE_MOCK ? '（演示）' : ''}</dt>
-                  <dd className="font-mono-tabular text-[#111827] text-right whitespace-nowrap">
+                  <dt className="text-ink-3 shrink-0">面积{USE_MOCK ? '（演示）' : ''}</dt>
+                  <dd className="font-mono-tabular text-ink text-right whitespace-nowrap">
                     {hoveredFeature.properties.area_mu.toFixed(2)} 亩 ·{' '}
                     {hoveredFeature.properties.area_m2.toLocaleString('zh-CN')} m²
                   </dd>
                 </div>
                 <div className="flex justify-between gap-2">
-                  <dt className="text-[#64748B]">AI 置信度</dt>
+                  <dt className="text-ink-3">AI 置信度</dt>
                   <dd
                     className={`font-mono-tabular ${
                       hoveredFeature.properties.confidence !== null &&
                       hoveredFeature.properties.confidence < 0.5
-                        ? 'text-rose-700 font-semibold'
-                        : 'text-[#111827]'
+                        ? 'text-danger font-semibold'
+                        : 'text-ink'
                     }`}
                   >
                     {hoveredFeature.properties.confidence !== null
@@ -1099,17 +1384,17 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
           )}
 
           {/* Coordinate HUD */}
-          <div className="absolute bottom-3 left-3 z-[600] bg-white/92 border border-[#DCE2E9] rounded px-2.5 py-1 text-[11px] font-mono-tabular text-[#334155] flex items-center gap-2.5 pointer-events-none shadow-xs max-w-[calc(100%-24px)]">
+          <div className="absolute bottom-3 left-3 z-[600] bg-surface/92 border border-line rounded px-2.5 py-1 text-[11px] font-mono-tabular text-ink-2 flex items-center gap-2.5 pointer-events-none shadow-xs max-w-[calc(100%-24px)]">
             <span>
               {cursorLngLat
                 ? `LNG ${cursorLngLat[0].toFixed(5)}°  LAT ${cursorLngLat[1].toFixed(5)}°`
                 : `CENTER ${((mapBBox[0] + mapBBox[2]) / 2).toFixed(5)}°E, ${((mapBBox[1] + mapBBox[3]) / 2).toFixed(5)}°N`}
             </span>
-            <span className="text-[#CBD5E1]">|</span>
+            <span className="text-ink-3">|</span>
             <span>EPSG:4326</span>
-            <span className="text-[#CBD5E1]">|</span>
+            <span className="text-ink-3">|</span>
             <span>Z{mapZoom}</span>
-            <span className="text-[#CBD5E1] hidden sm:inline">|</span>
+            <span className="text-ink-3 hidden sm:inline">|</span>
             <span className="hidden sm:inline">
               {blinkHideVectors ? '底图对照中' : `显示 ${filteredFeatures.length}/${allFeatures.length} 块`}
             </span>
@@ -1120,10 +1405,10 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
         <aside
           className={`${
             rightOpen ? 'w-[344px]' : 'w-0'
-          } transition-[width] duration-150 bg-white border-l border-[#DCE2E9] flex flex-col overflow-hidden shrink-0 z-20`}
+          } transition-[width] duration-150 bg-surface border-l border-line flex flex-col overflow-hidden shrink-0 z-20`}
         >
           <div className="w-[344px] h-full flex flex-col">
-            <div className="px-2 pt-2 border-b border-[#DCE2E9] flex items-center justify-between shrink-0 bg-[#F8FAFC]">
+            <div className="px-2 pt-2 border-b border-line flex items-center justify-between shrink-0 bg-subtle">
               <div className="flex items-center gap-0.5">
                 {(
                   [
@@ -1156,8 +1441,8 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                       onClick={() => setRightTab(id)}
                       className={`inline-flex items-center gap-1 px-2.5 py-2 text-xs font-medium border-b-2 -mb-px transition-colors whitespace-nowrap cursor-pointer ${
                         active
-                          ? 'border-[#1B4965] text-[#1B4965] bg-white rounded-t'
-                          : 'border-transparent text-[#475569] hover:text-[#111827]'
+                          ? 'border-accent text-accent-ink bg-surface rounded-t'
+                          : 'border-transparent text-ink-2 hover:text-ink'
                       }`}
                     >
                       <Icon className="w-3.5 h-3.5" />
@@ -1170,7 +1455,7 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
               <button
                 type="button"
                 onClick={() => setRightOpen(false)}
-                className="p-1.5 mb-1 text-[#64748B] hover:text-[#111827] cursor-pointer"
+                className="p-1.5 mb-1 text-ink-3 hover:text-ink cursor-pointer"
                 title="折叠右侧栏"
               >
                 <ChevronRight className="w-3.5 h-3.5" />
@@ -1180,33 +1465,34 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
             {/* TAB 1: Admin Deliverable Custody OR Reviewer Audit Verdict */}
             {rightTab === 'verdict' && isDeliverableMode && (
               <div className="flex-1 overflow-y-auto gis-scroll p-4 space-y-4 text-xs">
-                <div className="p-3 rounded border border-emerald-200 bg-emerald-50/60 space-y-1">
-                  <div className="inline-flex items-center gap-1.5 font-semibold text-emerald-900">
-                    <CheckCircle2 className="w-4 h-4 text-emerald-700" />
+                <div className="p-3 rounded border border-success/30 bg-success-soft space-y-1">
+                  <div className="inline-flex items-center gap-1.5 font-semibold text-success">
+                    <CheckCircle2 className="w-4 h-4 text-success" />
                     <span>
                       {task.status === 'done'
                         ? `终审归档成品 · v${task.current_version}`
                         : `过程态只读监控 · ${statusMeta.label}`}
                     </span>
                   </div>
-                  <p className="text-[11.5px] text-emerald-800/90 leading-relaxed">
+                  <p className="text-[11.5px] text-success/90 leading-relaxed">
                     管理员仅接收并检视最终成果与责任链档案，不介入调查编辑与审核流转操作。
                   </p>
                 </div>
 
                 {/* Full Chain-of-Custody Metadata */}
-                <dl className="border border-[#E4E7EC] rounded divide-y divide-[#F1F3F5] bg-white">
+                <dl className="border border-line rounded divide-y divide-line bg-surface">
                   {[
                     ['调查员', provenance.surveyorLabel],
                     ['审核员', provenance.reviewerLabel],
-                    ['最后修改时间', formatTimeFull(provenance.lastModifiedAt)],
-                    ['提交审核时间', formatTimeFull(provenance.submittedAt)],
-                    ['终审通过时间', formatTimeFull(provenance.approvedAt)],
-                    ['人工修正次数', `${provenance.editCount} 次（共 ${allFeatures.length} 个图斑）`],
+                    ['最后修改时间', formatDateTime(provenance.lastModifiedAt)],
+                    ['提交审核时间', formatDateTime(provenance.submittedAt)],
+                    ['终审通过时间', formatDateTime(provenance.approvedAt)],
+                    ['人工修正次数', `${provenance.editCount} 次`],
+                    [activeImage ? '当前影像图斑' : '测区图斑总数', polygonsQuery.isSuccess ? `${allFeatures.length} 个` : '—'],
                   ].map(([k, val]) => (
                     <div key={k} className="px-3 py-2 flex items-center justify-between gap-2">
-                      <dt className="text-[#71717A] shrink-0">{k}</dt>
-                      <dd className="font-mono-tabular text-[#18181B] text-right truncate">
+                      <dt className="text-ink-3 shrink-0">{k}</dt>
+                      <dd className="font-mono-tabular text-ink text-right truncate">
                         {val}
                       </dd>
                     </div>
@@ -1214,30 +1500,30 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                 </dl>
 
                 {provenance.approvalComment && (
-                  <div className="p-3 rounded border border-[#E4E7EC] bg-[#FAFAFB] space-y-1">
-                    <div className="text-[11px] font-medium text-[#71717A]">终审意见</div>
-                    <p className="text-[#3F3F46] leading-relaxed">{provenance.approvalComment}</p>
+                  <div className="p-3 rounded border border-line bg-subtle space-y-1">
+                    <div className="text-[11px] font-medium text-ink-3">终审意见</div>
+                    <p className="text-ink-2 leading-relaxed">{provenance.approvalComment}</p>
                   </div>
                 )}
 
                 {/* Deliverable Direct Export Controls */}
-                <div className="pt-2 border-t border-[#E4E7EC] space-y-2">
-                  <div className="text-[11.5px] font-semibold text-[#18181B]">成品成果导出</div>
+                <div className="pt-2 border-t border-line space-y-2">
+                  <div className="text-[11.5px] font-semibold text-ink">{activeImage ? '当前影像成果导出' : '成品成果导出'}</div>
                   <div className="grid grid-cols-2 gap-2">
                     <button
                       type="button"
-                      disabled={exportingFormat !== null}
+                      disabled={exportingFormat !== null || !imageScopeReady || polygonsQuery.isError}
                       onClick={() => handleDeliverableExport('geojson')}
-                      className="h-8 px-2.5 inline-flex items-center justify-center gap-1.5 text-xs font-medium text-white bg-[#1B4965] hover:bg-[#153A50] rounded disabled:opacity-50 cursor-pointer"
+                      className="h-8 px-2.5 inline-flex items-center justify-center gap-1.5 text-xs font-medium text-on-accent bg-accent hover:bg-accent-hover rounded disabled:opacity-50 cursor-pointer"
                     >
                       <Download className="w-3.5 h-3.5" />
                       <span>GeoJSON</span>
                     </button>
                     <button
                       type="button"
-                      disabled={exportingFormat !== null}
+                      disabled={exportingFormat !== null || !imageScopeReady || polygonsQuery.isError}
                       onClick={() => handleDeliverableExport('kml')}
-                      className="h-8 px-2.5 inline-flex items-center justify-center gap-1.5 text-xs font-medium text-[#18181B] bg-white border border-[#D0D5DD] hover:bg-[#F7F8FA] rounded disabled:opacity-50 cursor-pointer"
+                      className="h-8 px-2.5 inline-flex items-center justify-center gap-1.5 text-xs font-medium text-ink bg-surface border border-line-strong hover:bg-raised rounded disabled:opacity-50 cursor-pointer"
                     >
                       <Download className="w-3.5 h-3.5" />
                       <span>KML</span>
@@ -1245,56 +1531,56 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                   </div>
                   <button
                     type="button"
-                    onClick={() => navigate(`/tasks/${task.id}/stats`)}
-                    className="w-full h-8 px-3 inline-flex items-center justify-center gap-1.5 text-xs font-medium text-[#1B4965] bg-white border border-[#1B4965]/35 hover:bg-[#1B4965]/5 rounded cursor-pointer"
+                    onClick={() => navigate(statsHref)}
+                    className="w-full h-8 px-3 inline-flex items-center justify-center gap-1.5 text-xs font-medium text-accent-ink bg-surface border border-accent/30 hover:bg-accent/5 rounded cursor-pointer"
                   >
                     <BarChart3 className="w-3.5 h-3.5" />
                     <span>打开完整面积统计与报表</span>
                   </button>
-                  <Link to={'/tasks/' + task.id + '/report'} className="block rounded border border-[#D0D5DD] px-3 py-2 text-center text-xs font-medium text-[#1B4965] hover:bg-[#F7F8FA]">查看与下载调查报告</Link>
+                  <Link to={'/tasks/' + task.id + '/report'} className="block rounded border border-line-strong px-3 py-2 text-center text-xs font-medium text-accent-ink hover:bg-raised">查看与下载调查报告</Link>
                 </div>
               </div>
             )}
 
             {rightTab === 'verdict' && !isDeliverableMode && (
               <div className="flex-1 overflow-y-auto gis-scroll p-4 space-y-4 text-xs">
-                <Link to={'/tasks/' + task.id + '/quality'} className="block rounded border border-[#D0D5DD] px-3 py-2 text-center text-xs font-medium text-[#1B4965] hover:bg-[#F7F8FA]">核对调查范围与图斑质量</Link>
+                <Link to={'/tasks/' + task.id + '/quality'} className="block rounded border border-line-strong px-3 py-2 text-center text-xs font-medium text-accent-ink hover:bg-raised">核对调查范围与图斑质量</Link>
                 {/* Compact Hairline Audit Summary Strip */}
-                <div className="grid grid-cols-4 border border-[#E4E7EC] rounded divide-x divide-[#E4E7EC] bg-[#FAFAFB] text-center">
+                <div className="grid grid-cols-4 border border-line rounded divide-x divide-line bg-subtle text-center">
                   <div className="py-2">
-                    <div className="text-[10.5px] text-[#71717A]">总地块</div>
-                    <div className="font-mono-tabular text-sm font-semibold text-[#18181B] mt-0.5">
+                    <div className="text-[10.5px] text-ink-3">总地块</div>
+                    <div className="font-mono-tabular text-sm font-semibold text-ink mt-0.5">
                       {allFeatures.length}
                     </div>
                   </div>
                   <div className="py-2">
-                    <div className="text-[10.5px] text-[#71717A]">人工修正</div>
-                    <div className="font-mono-tabular text-sm font-semibold text-[#1B4965] mt-0.5">
+                    <div className="text-[10.5px] text-ink-3">人工修正</div>
+                    <div className="font-mono-tabular text-sm font-semibold text-accent-ink mt-0.5">
                       {manualEditedFeatures.length}
                     </div>
                   </div>
                   <div className="py-2">
-                    <div className="text-[10.5px] text-[#71717A]">低置信度</div>
+                    <div className="text-[10.5px] text-ink-3">低置信度</div>
                     <div
                       className={`font-mono-tabular text-sm font-semibold mt-0.5 ${
-                        lowConfidenceFeatures.length > 0 ? 'text-rose-700' : 'text-[#18181B]'
+                        lowConfidenceFeatures.length > 0 ? 'text-danger' : 'text-ink'
                       }`}
                     >
                       {lowConfidenceFeatures.length}
                     </div>
                   </div>
                   <div className="py-2">
-                    <div className="text-[10.5px] text-[#71717A]">已核查</div>
-                    <div className="font-mono-tabular text-sm font-semibold text-[#18181B] mt-0.5">
-                      {checkedQcCount}/{totalQcTargetCount}
+                    <div className="text-[10.5px] text-ink-3">已核查</div>
+                    <div className="font-mono-tabular text-sm font-semibold text-ink mt-0.5">
+                      {checkedQcCount}/{qcTargets.length}
                     </div>
                   </div>
                 </div>
 
                 {/* Surveyor Modification Summary Card (direct visibility for Reviewer) */}
-                <div className="p-3 rounded border border-[#E4E7EC] bg-[#FAFAFB] space-y-2">
+                <div className="p-3 rounded border border-line bg-subtle space-y-2">
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11.5px] font-semibold text-[#18181B]">
+                    <span className="text-[11.5px] font-semibold text-ink">
                       调查员修改概况
                     </span>
                     <button
@@ -1303,21 +1589,21 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                         setChangesFilter('edits');
                         setRightTab('changes');
                       }}
-                      className="text-[11px] font-medium text-[#1B4965] hover:underline cursor-pointer"
+                      className="text-[11px] font-medium text-accent-ink hover:underline cursor-pointer"
                     >
                       查看全部修改记录 ({surveyorEditVersions.length}) →
                     </button>
                   </div>
-                  <div className="grid grid-cols-2 gap-y-1 gap-x-2 text-[11px] text-[#52525B]">
+                  <div className="grid grid-cols-2 gap-y-1 gap-x-2 text-[11px] text-ink-2">
                     <div>
-                      调查员：<span className="text-[#18181B]">{provenance.surveyorLabel}</span>
+                      调查员：<span className="text-ink">{provenance.surveyorLabel}</span>
                     </div>
                     <div className="font-mono-tabular text-right">
                       修改 {surveyorEditVersions.length} 次
                     </div>
-                    <div className="col-span-2 font-mono-tabular text-[#71717A]">
-                      最后修改：{formatTimeFull(provenance.lastModifiedAt)} · 提交：
-                      {formatTimeFull(provenance.submittedAt)}
+                    <div className="col-span-2 font-mono-tabular text-ink-3">
+                      最后修改：{formatDateTime(provenance.lastModifiedAt)} · 提交：
+                      {formatDateTime(provenance.submittedAt)}
                     </div>
                   </div>
                 </div>
@@ -1327,10 +1613,10 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                   <div
                     className={`p-3 rounded border text-[11.5px] leading-relaxed ${
                       task.last_review.action === 'reject'
-                        ? 'bg-rose-50/70 border-rose-200 text-rose-900'
+                        ? 'bg-danger-soft border-danger/30 text-danger'
                         : task.last_review.action === 'approve'
-                          ? 'bg-emerald-50/70 border-emerald-200 text-emerald-950'
-                          : 'bg-[#F8FAFC] border-[#DCE2E9] text-[#334155]'
+                          ? 'bg-success-soft border-success/30 text-success'
+                          : 'bg-subtle border-line text-ink-2'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2 font-medium mb-1">
@@ -1342,7 +1628,7 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                             : `终审归档意见（${task.last_review.by.username}）`}
                       </span>
                       <span className="font-mono-tabular text-[10.5px] opacity-75">
-                        {formatTimeShort(task.last_review.at)}
+                        {formatMonthDayTime(task.last_review.at)}
                       </span>
                     </div>
                     <p>{task.last_review.comment ?? '无附加说明'}</p>
@@ -1351,7 +1637,7 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
 
                 {/* Currently Selected Polygon Inspection Card + Cite to Comment */}
                 {selectedFeature && (
-                  <div className="p-3 rounded border border-[#1B4965]/30 bg-[#F8FAFC] space-y-2">
+                  <div className="p-3 rounded border border-accent/30 bg-subtle space-y-2">
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2 min-w-0">
                         <span
@@ -1363,10 +1649,10 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                               LAND_COVER_MAP[selectedFeature.properties.class_id].borderColor,
                           }}
                         />
-                        <span className="font-semibold text-[#18181B] truncate">
+                        <span className="font-semibold text-ink truncate">
                           {LAND_COVER_MAP[selectedFeature.properties.class_id].label}
                         </span>
-                        <span className="font-mono-tabular text-[11px] text-[#64748B] truncate">
+                        <span className="font-mono-tabular text-[11px] text-ink-3 truncate">
                           {selectedFeature.id}
                         </span>
                       </div>
@@ -1384,7 +1670,7 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                               `[${selectedFeature.id} · ${clsLabel}${confText}] 请复核该地块边界与类别。`,
                             );
                           }}
-                          className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-[#1B4965] bg-white border border-[#1B4965]/30 rounded hover:bg-[#1B4965]/6 shrink-0 cursor-pointer"
+                          className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-accent-ink bg-surface border border-accent/30 rounded hover:bg-accent/6 shrink-0 cursor-pointer"
                         >
                           <Quote className="w-3 h-3" />
                           <span>引用至意见</span>
@@ -1392,7 +1678,7 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                       )}
                     </div>
 
-                    <div className="grid grid-cols-2 gap-2 text-[11px] font-mono-tabular text-[#334155]">
+                    <div className="grid grid-cols-2 gap-2 text-[11px] font-mono-tabular text-ink-2">
                       <div>
                         面积：{selectedFeature.properties.area_mu.toFixed(2)} 亩
                       </div>
@@ -1402,7 +1688,7 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                           ? `${(selectedFeature.properties.confidence * 100).toFixed(1)}%`
                           : '人工新增'}
                       </div>
-                      <div className="col-span-2 font-sans text-[#52525B]">
+                      <div className="col-span-2 font-sans text-ink-2">
                         来源：
                         {selectedFeature.properties.source === 'manual'
                           ? `人工修正（v${selectedFeature.properties.updated_in_version} · ${selectedFeature.properties.modified_by?.username ?? ''}）`
@@ -1417,18 +1703,18 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
 
                 {/* Structured QC Checklist */}
                 <div className="space-y-2 pt-1">
-                  <div className="text-[11px] font-semibold text-[#18181B]">审阅核查要点</div>
+                  <div className="text-[11px] font-semibold text-ink">审阅核查要点</div>
                   <div className="space-y-1.5">
                     {QC_CHECKLIST_ITEMS.map((item) => (
                       <label
                         key={item.id}
-                        className="flex items-start gap-2 text-[11.5px] text-[#3F3F46] leading-snug cursor-pointer"
+                        className="flex items-start gap-2 text-[11.5px] text-ink-2 leading-snug cursor-pointer"
                       >
                         <input
                           type="checkbox"
                           checked={checkedCriteria.has(item.id)}
                           onChange={() => toggleCriteria(item.id)}
-                          className="accent-[#1B4965] mt-0.5 shrink-0"
+                          className="accent-accent mt-0.5 shrink-0"
                         />
                         <span>{item.label}</span>
                       </label>
@@ -1438,16 +1724,16 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
 
                 {/* Inline Audit Decision Form */}
                 {reviewAllowed ? (
-                  <div className="pt-3 border-t border-[#E4E7EC] space-y-3">
+                  <div className="pt-3 border-t border-line space-y-3">
                     <div>
                       <div className="flex items-center justify-between mb-1.5">
                         <label
                           htmlFor="inline-review-comment"
-                          className="text-[11.5px] font-semibold text-[#18181B]"
+                          className="text-[11.5px] font-semibold text-ink"
                         >
                           审核意见（驳回必填）
                         </label>
-                        <span className="font-mono-tabular text-[10.5px] text-[#71717A]">
+                        <span className="font-mono-tabular text-[10.5px] text-ink-3">
                           {reviewComment.length}/500
                         </span>
                       </div>
@@ -1461,23 +1747,23 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                           if (commentError) setCommentError(null);
                         }}
                         placeholder="点击地图地块可“引用至意见”，或直接填写核查结果与整改要求..."
-                        className="w-full px-2.5 py-2 text-xs leading-relaxed bg-white border border-[#CBD5E1] rounded focus:outline-none focus:border-[#1B4965] resize-none"
+                        className="w-full px-2.5 py-2 text-xs leading-relaxed bg-surface border border-line-strong rounded focus:outline-none focus:border-accent resize-none"
                       />
                       {commentError && (
-                        <div className="mt-1 text-[11px] text-rose-700">{commentError}</div>
+                        <div className="mt-1 text-[11px] text-danger">{commentError}</div>
                       )}
                     </div>
 
                     {/* Quick Reject Phrase Inserters */}
                     <div className="space-y-1">
-                      <div className="text-[10.5px] text-[#71717A]">常用驳回条款（点击填入）：</div>
+                      <div className="text-[10.5px] text-ink-3">常用驳回条款（点击填入）：</div>
                       <div className="flex flex-wrap gap-1.5">
                         {QUICK_REJECT_TEMPLATES.map((tpl) => (
                           <button
                             key={tpl}
                             type="button"
                             onClick={() => appendToComment(tpl)}
-                            className="px-2 py-1 text-[11px] text-[#475569] bg-[#F8FAFC] hover:bg-[#EDF1F5] border border-[#E2E8F0] rounded text-left transition-colors cursor-pointer"
+                            className="px-2 py-1 text-[11px] text-ink-2 bg-subtle hover:bg-raised border border-line rounded text-left transition-colors cursor-pointer"
                           >
                             + {tpl}
                           </button>
@@ -1487,18 +1773,18 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
 
                     {/* Approve / Reject Action Bar */}
                     {confirmApproveOpen ? (
-                      <div className="p-3 bg-emerald-50 border border-emerald-200 rounded space-y-2.5">
-                        <div className="text-[11.5px] text-emerald-950 font-medium">
+                      <div className="p-3 bg-success-soft border border-success/30 rounded space-y-2.5">
+                        <div className="text-[11.5px] text-success font-medium">
                           确认通过并归档 v{task.current_version}？
                         </div>
-                        <p className="text-[11px] text-emerald-800 leading-relaxed">
+                        <p className="text-[11px] text-success leading-relaxed">
                           通过后任务状态将变更为“已完成”，所有多边形自动锁定不可再编辑。
                         </p>
                         <div className="flex items-center gap-2">
                           <button
                             type="button"
                             onClick={() => setConfirmApproveOpen(false)}
-                            className="flex-1 h-8 text-xs text-[#3F3F46] bg-white border border-[#D0D5DD] rounded hover:bg-[#F7F8FA] cursor-pointer"
+                            className="flex-1 h-8 text-xs text-ink-2 bg-surface border border-line-strong rounded hover:bg-raised cursor-pointer"
                           >
                             取消
                           </button>
@@ -1506,7 +1792,7 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                             type="button"
                             disabled={reviewMutation.isPending}
                             onClick={handleApproveConfirm}
-                            className="flex-1 h-8 text-xs font-medium text-white bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 rounded cursor-pointer"
+                            className="flex-1 h-8 text-xs font-medium text-success bg-success-soft hover:bg-success/20 disabled:opacity-50 rounded cursor-pointer"
                           >
                             {reviewMutation.isPending ? '提交中...' : '确认通过归档'}
                           </button>
@@ -1518,7 +1804,7 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                           type="button"
                           disabled={reviewMutation.isPending}
                           onClick={handleRejectClick}
-                          className="h-9 inline-flex items-center justify-center gap-1.5 text-xs font-medium text-rose-700 bg-white hover:bg-rose-50 border border-rose-300 rounded transition-colors cursor-pointer disabled:opacity-50"
+                          className="h-9 inline-flex items-center justify-center gap-1.5 text-xs font-medium text-danger bg-surface hover:bg-danger-soft border border-danger/30 rounded transition-colors cursor-pointer disabled:opacity-50"
                         >
                           <XCircle className="w-3.5 h-3.5" />
                           <span>驳回修改</span>
@@ -1527,7 +1813,7 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                           type="button"
                           disabled={reviewMutation.isPending}
                           onClick={() => setConfirmApproveOpen(true)}
-                          className="h-9 inline-flex items-center justify-center gap-1.5 text-xs font-medium text-white bg-emerald-700 hover:bg-emerald-800 rounded transition-colors cursor-pointer disabled:opacity-50"
+                          className="h-9 inline-flex items-center justify-center gap-1.5 text-xs font-medium text-success bg-success-soft hover:bg-success/20 rounded transition-colors cursor-pointer disabled:opacity-50"
                         >
                           <Check className="w-3.5 h-3.5" />
                           <span>通过并归档</span>
@@ -1536,8 +1822,8 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                     )}
                   </div>
                 ) : (
-                  <div className="p-3 bg-emerald-50/70 border border-emerald-200 rounded space-y-2">
-                    <div className="inline-flex items-center gap-1.5 text-emerald-800 font-medium">
+                  <div className="p-3 bg-success-soft border border-success/30 rounded space-y-2">
+                    <div className="inline-flex items-center gap-1.5 text-success font-medium">
                       <CheckCircle2 className="w-4 h-4" />
                       <span>本任务已终审归档（只读）</span>
                     </div>
@@ -1545,7 +1831,7 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                       <button
                         type="button"
                         onClick={() => navigate(`/reviews/${nextUnreviewedTask.id}`)}
-                        className="w-full h-8 text-xs font-medium text-white bg-[#1B4965] hover:bg-[#153A50] rounded cursor-pointer"
+                        className="w-full h-8 text-xs font-medium text-on-accent bg-accent hover:bg-accent-hover rounded cursor-pointer"
                       >
                         前往下一项未审核任务
                       </button>
@@ -1557,10 +1843,14 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
 
             {/* TAB 2: Area Statistics */}
             {rightTab === 'issues' && (
-              <div className="flex-1 overflow-y-auto gis-scroll p-4 text-xs">
-                <ReviewIssuesPanel
+              <div
+                data-review-issues-panel
+                tabIndex={-1}
+                aria-label="审核问题面板"
+                className="flex-1 overflow-y-auto gis-scroll p-4 text-xs"
+              >
+                <WorkspaceIssuesPanel
                   taskId={taskId}
-                  mode="review"
                   selectedFeature={selectedFeature}
                   cursorLngLat={cursorLngLat}
                   onLocate={(issue) => {
@@ -1579,10 +1869,10 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
 
             {rightTab === 'stats' && (
               <div className="flex-1 overflow-y-auto gis-scroll p-3.5 space-y-3.5 text-xs">
-                <div className="flex items-center gap-1 p-0.5 bg-[#E9EEF3] rounded">
+                <div className="flex items-center gap-1 p-0.5 bg-inset rounded">
                   {(
                     [
-                      { id: 'task' as const, label: '整个任务' },
+                      { id: 'task' as const, label: activeImage ? '当前影像' : '整个任务' },
                       { id: 'bbox' as const, label: '当前视野' },
                       { id: 'ids' as const, label: '选中地块' },
                     ] as const
@@ -1593,8 +1883,8 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                       onClick={() => setStatsScope(sc.id)}
                       className={`flex-1 py-1 text-[11.5px] font-medium rounded transition-colors cursor-pointer ${
                         statsScope === sc.id
-                          ? 'bg-white text-[#111827] shadow-xs'
-                          : 'text-[#475569] hover:text-[#111827]'
+                          ? 'bg-surface text-ink shadow-xs'
+                          : 'text-ink-2 hover:text-ink'
                       }`}
                     >
                       {sc.label}
@@ -1603,28 +1893,30 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                 </div>
 
                 {USE_MOCK && (
-                  <div className="text-[11px] text-[#64748B] leading-relaxed">
+                  <div className="text-[11px] text-ink-3 leading-relaxed">
                     注：当前为演示面积；接入后端后按{' '}
                     <span className="font-mono-tabular">WGS84</span> 椭球计算面积。
                   </div>
                 )}
 
                 {statsScope === 'ids' && !selectedId ? (
-                  <div className="py-10 text-center text-[#64748B]">
+                  <div className="py-10 text-center text-ink-3">
                     请在地图上单击一个地块后查看单地块面积统计。
                   </div>
+                ) : statsQuery.isError ? (
+                  <p role="alert" className="py-4 text-danger">{statsQuery.error.message}</p>
                 ) : statsQuery.data ? (
                   <>
-                    <div className="grid grid-cols-2 border border-[#DCE2E9] rounded divide-x divide-[#DCE2E9] bg-[#F8FAFC]">
+                    <div className="grid grid-cols-2 border border-line rounded divide-x divide-line bg-subtle">
                       <div className="p-2.5">
-                        <div className="text-[10.5px] text-[#64748B]">总面积（亩）</div>
-                        <div className="mt-0.5 font-mono-tabular text-base font-semibold text-[#111827]">
+                        <div className="text-[10.5px] text-ink-3">总面积（亩）</div>
+                        <div className="mt-0.5 font-mono-tabular text-base font-semibold text-ink">
                           {statsQuery.data.total_area_mu.toFixed(2)}
                         </div>
                       </div>
                       <div className="p-2.5">
-                        <div className="text-[10.5px] text-[#64748B]">总面积（m²）</div>
-                        <div className="mt-0.5 font-mono-tabular text-base font-semibold text-[#111827]">
+                        <div className="text-[10.5px] text-ink-3">总面积（m²）</div>
+                        <div className="mt-0.5 font-mono-tabular text-base font-semibold text-ink">
                           {statsQuery.data.total_area_m2.toLocaleString('zh-CN', {
                             maximumFractionDigits: 1,
                           })}
@@ -1632,8 +1924,8 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                       </div>
                     </div>
 
-                    <div className="border border-[#EDF1F5] rounded p-2.5">
-                      <div className="flex items-center justify-between text-[11px] text-[#64748B] mb-1">
+                    <div className="border border-line rounded p-2.5">
+                      <div className="flex items-center justify-between text-[11px] text-ink-3 mb-1">
                         <span>7 类面积分布（亩）</span>
                         <span className="font-mono-tabular">v{statsQuery.data.version}</span>
                       </div>
@@ -1642,19 +1934,19 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
 
                     <table className="w-full text-[11.5px] border-collapse">
                       <thead>
-                        <tr className="border-b border-[#DCE2E9] text-[#64748B]">
+                        <tr className="border-b border-line text-ink-3">
                           <th className="py-1.5 text-left font-medium">类别</th>
                           <th className="py-1.5 text-right font-medium">块数</th>
                           <th className="py-1.5 text-right font-medium">亩</th>
                           <th className="py-1.5 text-right font-medium">占比</th>
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-[#F1F5F9]">
+                      <tbody className="divide-y divide-line">
                         {statsQuery.data.items.map((item) => {
                           const cls = LAND_COVER_MAP[item.class_id];
                           return (
                             <tr key={item.class_id}>
-                              <td className="py-1.5 flex items-center gap-1.5 text-[#111827]">
+                              <td className="py-1.5 flex items-center gap-1.5 text-ink">
                                 <span
                                   className="w-2.5 h-2.5 rounded-[2px] border shrink-0"
                                   style={{
@@ -1664,13 +1956,13 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                                 />
                                 <span>{cls.label}</span>
                               </td>
-                              <td className="py-1.5 text-right font-mono-tabular text-[#475569]">
+                              <td className="py-1.5 text-right font-mono-tabular text-ink-2">
                                 {item.polygon_count}
                               </td>
-                              <td className="py-1.5 text-right font-mono-tabular text-[#111827]">
+                              <td className="py-1.5 text-right font-mono-tabular text-ink">
                                 {item.area_mu.toFixed(2)}
                               </td>
-                              <td className="py-1.5 text-right font-mono-tabular text-[#475569]">
+                              <td className="py-1.5 text-right font-mono-tabular text-ink-2">
                                 {(item.ratio * 100).toFixed(1)}%
                               </td>
                             </tr>
@@ -1680,7 +1972,7 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                     </table>
                   </>
                 ) : (
-                  <div className="py-8 text-center text-[#64748B]">正在加载统计数据...</div>
+                  <div className="py-8 text-center text-ink-3">正在加载统计数据...</div>
                 )}
               </div>
             )}
@@ -1688,14 +1980,14 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
             {/* TAB 3: Surveyor Modification Records & Full Workflow Traceability */}
             {rightTab === 'changes' && (
               <div className="flex-1 overflow-y-auto gis-scroll p-3.5 text-xs space-y-3">
-                <div className="flex items-center gap-1 p-0.5 bg-[#E9EEF3] rounded">
+                <div className="flex items-center gap-1 p-0.5 bg-inset rounded">
                   <button
                     type="button"
                     onClick={() => setChangesFilter('edits')}
                     className={`flex-1 py-1 text-[11.5px] font-medium rounded transition-colors cursor-pointer ${
                       changesFilter === 'edits'
-                        ? 'bg-white text-[#111827] shadow-xs'
-                        : 'text-[#475569] hover:text-[#111827]'
+                        ? 'bg-surface text-ink shadow-xs'
+                        : 'text-ink-2 hover:text-ink'
                     }`}
                   >
                     仅调查员修改 ({surveyorEditVersions.length})
@@ -1705,20 +1997,20 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                     onClick={() => setChangesFilter('all')}
                     className={`flex-1 py-1 text-[11.5px] font-medium rounded transition-colors cursor-pointer ${
                       changesFilter === 'all'
-                        ? 'bg-white text-[#111827] shadow-xs'
-                        : 'text-[#475569] hover:text-[#111827]'
+                        ? 'bg-surface text-ink shadow-xs'
+                        : 'text-ink-2 hover:text-ink'
                     }`}
                   >
                     全部流转 ({versionItems.length})
                   </button>
                 </div>
 
-                <div className="text-[11px] text-[#64748B]">
+                <div className="text-[11px] text-ink-3">
                   点击地块编号可在卫星底图上直接定位核查对应修改区域：
                 </div>
 
                 {visibleVersions.length === 0 ? (
-                  <div className="py-8 text-center text-[#71717A]">
+                  <div className="py-8 text-center text-ink-3">
                     该任务暂无调查员人工修改记录
                   </div>
                 ) : (
@@ -1730,33 +2022,33 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                           key={`${v.version}-${v.change_type}-${idx}`}
                           className={`p-2.5 border rounded space-y-1.5 ${
                             isEdit
-                              ? 'border-[#CBD5E1] bg-white'
-                              : 'border-[#EDF1F5] bg-[#F8FAFC]'
+                              ? 'border-line-strong bg-surface'
+                              : 'border-line bg-subtle'
                           }`}
                         >
                           <div className="flex items-center justify-between gap-2">
                             <div className="flex items-center gap-1.5">
-                              <span className="font-mono-tabular font-semibold text-[#111827]">
+                              <span className="font-mono-tabular font-semibold text-ink">
                                 v{v.version}
                               </span>
                               <span
                                 className={`font-medium ${
                                   v.change_type === 'approve'
-                                    ? 'text-emerald-700'
+                                    ? 'text-success'
                                     : v.change_type === 'reject'
-                                      ? 'text-rose-700'
-                                      : 'text-[#1B4965]'
+                                      ? 'text-danger'
+                                      : 'text-accent-ink'
                                 }`}
                               >
                                 {CHANGE_TYPE_LABELS[v.change_type]}
                               </span>
                             </div>
-                            <span className="font-mono-tabular text-[10.5px] text-[#64748B]">
-                              {formatTimeFull(v.changed_at)}
+                            <span className="font-mono-tabular text-[10.5px] text-ink-3">
+                              {formatDateTime(v.changed_at)}
                             </span>
                           </div>
                           {v.change_log && (
-                            <div className="text-[11.5px] text-[#334155] leading-relaxed">
+                            <div className="text-[11.5px] text-ink-2 leading-relaxed">
                               {v.change_log}
                             </div>
                           )}
@@ -1770,7 +2062,7 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                                     type="button"
                                     disabled={!match}
                                     onClick={() => match && inspectPolygon(match)}
-                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 font-mono-tabular text-[10.5px] bg-[#F8FAFC] border border-[#CBD5E1] rounded text-[#1B4965] hover:border-[#1B4965] disabled:opacity-45 cursor-pointer"
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 font-mono-tabular text-[10.5px] bg-subtle border border-line-strong rounded text-accent-ink hover:border-accent disabled:opacity-45 cursor-pointer"
                                   >
                                     <Crosshair className="w-2.5 h-2.5" />
                                     <span>{pid}</span>
@@ -1779,7 +2071,7 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
                               })}
                             </div>
                           )}
-                          <div className="text-[10.5px] font-mono-tabular text-[#64748B]">
+                          <div className="text-[10.5px] font-mono-tabular text-ink-3">
                             {v.changed_by
                               ? resolveUserDisplay(v.changed_by.username)
                               : 'AI 分割模型'}{' '}
@@ -1795,6 +2087,58 @@ export function ReviewWorkspacePage({ mode }: ReviewWorkspacePageProps = {}) {
           </div>
         </aside>
       </div>
+
+      {/* 键盘快捷键说明：? 打开，Esc / ? / 关闭按钮收起 */}
+      <Modal
+        open={shortcutsOpen}
+        onClose={closeShortcuts}
+        title="键盘快捷键"
+        description="焦点在输入框 / 下拉框 / 可编辑区域，或已有弹窗打开时不触发；⌘/Ctrl 组合键仍交给浏览器。"
+        size="md"
+        topInset={48}
+        footer={
+          <>
+            <span className="mr-auto text-[11px] text-[var(--gis-ink-muted)]">按 Esc 关闭</span>
+            <Button variant="primary" size="sm" onClick={closeShortcuts}>
+              知道了
+            </Button>
+          </>
+        }
+      >
+        <table className="w-full border-collapse text-[12.5px]">
+          <thead>
+            <tr className="border-b border-[var(--gis-border)] text-left text-[11px] text-[var(--gis-ink-muted)]">
+              <th scope="col" className="w-[92px] pb-2 pr-3 font-medium">
+                按键
+              </th>
+              <th scope="col" className="pb-2 font-medium">
+                作用
+              </th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-[var(--gis-border)]">
+            {SHORTCUT_ROWS.map((row) => (
+              <tr key={row.keys.join('+')}>
+                <td className="py-2 pr-3 align-top">
+                  <span className="flex flex-wrap gap-1">
+                    {row.keys.map((key) => (
+                      <kbd
+                        key={key}
+                        className="inline-flex min-w-[24px] items-center justify-center rounded-[var(--gis-radius-sm)] border border-[var(--gis-border)] bg-[var(--gis-surface-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--gis-ink)]"
+                      >
+                        {key}
+                      </kbd>
+                    ))}
+                  </span>
+                </td>
+                <td className="py-2 leading-relaxed text-[var(--gis-ink-secondary)]">
+                  {row.description}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </Modal>
     </div>
   );
 }

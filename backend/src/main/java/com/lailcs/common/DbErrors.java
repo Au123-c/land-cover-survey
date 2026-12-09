@@ -27,6 +27,10 @@ public final class DbErrors {
             return null;
         }
         String head = message.trim().toUpperCase();
+        if (head.startsWith("IMAGE_SOURCE_UNRESOLVED")) {
+            return new ApiException(409, "IMAGE_SOURCE_UNRESOLVED",
+                    "此影像含来源无法还原的历史图斑。请查看全任务成果，或新建任务重新分析影像。");
+        }
         if (head.startsWith("VERSION_CONFLICT")) {
             return ApiException.versionConflict();
         }

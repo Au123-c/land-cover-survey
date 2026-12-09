@@ -78,20 +78,42 @@ public class ExportController {
                                            @RequestParam(defaultValue = "EPSG:4326") String crs,
                                            @RequestParam(required = false) Integer version,
                                            @RequestParam(required = false) String bbox,
-                                           @RequestParam(required = false) String ids) {
+                                           @RequestParam(required = false) String ids,
+                                           @RequestParam(name="image_id", required=false) UUID imageId) {
         TaskRow task = tasks.getForView(principal, taskId);
         int v = TaskState.resolveReadableVersion(task, version);
         var box = parseBbox(bbox);
         var wanted = parseIds(ids);
-        var rows = polygons.listByVersion(taskId, v, box, null);
+        var rows = polygons.listByVersion(taskId, v, box, null, 0, 0, imageId);
         if (wanted != null) {
             rows = rows.stream().filter(r -> wanted.contains(r.featureId())).toList();
         }
         ExportService.ExportResult result = export.export(format, task.name(), v, rows, crs);
-        return ResponseEntity.ok()
-                .contentType(MediaType.parseMediaType(result.mediaType()))
-                .header("Content-Disposition", ExportService.contentDisposition(result.filename()))
-                .body(new ByteArrayResource(result.body()));
+        return fileResponse(result.mediaType(), result.filename(), result.body());
+    }
+
+    /**
+     * 把导出结果先落到临时文件，再用 {@link FileSystemResource} 往外推。
+     *
+     * <p>为什么不直接 {@code new ByteArrayResource(bytes)}：一条 5000 图斑的 GeoJSON 大约 3 MB，
+     * 十余万图斑的成果包能到 100 MB 以上；直接挂在响应体上时，Spring 还需要把它再完整读一遍写 socket，
+     * 等于同一份数据在堆里同时存在两份，并发几个导出就可能 OOM。走文件后 JVM 只需要固定大小的缓冲区，
+     * 临时文件在响应结束后（{@code deleteOnExit}）清理。</p>
+     */
+    private ResponseEntity<Resource> fileResponse(String mediaType, String filename, byte[] body) {
+        try {
+            Path tmp = Files.createTempFile("lailcs-export-", filename.endsWith(".zip") ? ".zip" : ".dat");
+            tmp.toFile().deleteOnExit();
+            Files.write(tmp, body);
+            Resource resource = new FileSystemResource(tmp);
+            return ResponseEntity.ok()
+                    .contentType(MediaType.parseMediaType(mediaType))
+                    .header("Content-Disposition", ExportService.contentDisposition(filename))
+                    .contentLength(resource.contentLength())
+                    .body(resource);
+        } catch (java.io.IOException e) {
+            throw ApiException.internalError();
+        }
     }
 
     @PostMapping("/report")
@@ -101,12 +123,12 @@ public class ExportController {
         TaskRow task = tasks.getForView(principal, taskId);
         // 报告是"结果"的呈现：只有 reviewing/done 才允许出（与查看多边形、统计、导出同一道门）
         com.lailcs.common.TaskState.ensureAction(task, "read_result");
-        ReportRequest req = body == null ? new ReportRequest(null, null) : body;
+        ReportRequest req = body == null ? new ReportRequest(null, null, null) : body;
         int v = req.version() == null ? task.currentVersion() : req.version();
         if (v < 1 || v > task.currentVersion()) {
             throw com.lailcs.common.ApiException.validationError("请选择任务已有的成果版本", null);
         }
-        ReportOut out = reports.create(task, v, req.mapSnapshot());
+        ReportOut out = reports.create(task, v, req.mapSnapshot(), !Boolean.FALSE.equals(req.includeMap()));
         return ResponseEntity.status(HttpStatus.ACCEPTED).body(out);
     }
 

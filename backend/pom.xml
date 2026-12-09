@@ -69,6 +69,16 @@
             <artifactId>spring-security-crypto</artifactId>
         </dependency>
 
+        <!-- 可观测性：/actuator/health 与 /actuator/prometheus（课程演示监控指标） -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-actuator</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.micrometer</groupId>
+            <artifactId>micrometer-registry-prometheus</artifactId>
+        </dependency>
+
         <!-- JWT -->
         <dependency>
             <groupId>io.jsonwebtoken</groupId>
@@ -182,6 +192,13 @@
                     <include>06-field-checks.sql</include>
                     <include>07-monitoring.sql</include>
                     <include>08-field-dispatch.sql</include>
+                    <include>09-hardening.sql</include>
+                        <include>10-analysis.sql</include>
+                  <include>11-radiometry.sql</include>
+                    <include>12-quality-gate.sql</include>
+                    <include>13-perf-indexes.sql</include>
+                    <include>14-image-sources.sql</include>
+                    <include>15-change-image-cases.sql</include>
                 </includes>
             </resource>
         </resources>
